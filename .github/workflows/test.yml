@@ -1,3 +1,7 @@
+# llama-cpp's natives are required components (llama-cpp#28), so a checkout
+# without them does not load. Build the CPU flavor (same scripts and flags as
+# the published overlays, minus CUDA/Vulkan) per platform, cached on the
+# llama.cpp commit + build inputs, then load and test it in native-check.yml.
 name: test
 
 on:
@@ -7,6 +11,83 @@ on:
     branches: [main]
   workflow_dispatch:
 
+env:
+  LLAMA_CPP_UPSTREAM: https://github.com/ggml-org/llama.cpp
+
 jobs:
-  test:
-    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+  natives:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu:24.04, like the published build (nvidia/cuda:*-ubuntu24.04):
+          # ubuntu-latest's glibc is newer than the overlay's GLIBC_2.38 floor.
+          - runner: ubuntu-latest
+            container: ubuntu:24.04
+            artifact: native-linux-amd64
+          - runner: windows-2022
+            artifact: native-windows-amd64
+          - runner: macos-latest
+            artifact: native-darwin-arm64
+    name: natives (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container && matrix.container || fromJSON('null') }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake git ninja-build patchelf ca-certificates curl
+
+      - uses: actions/checkout@v5
+
+      - name: Resolve llama.cpp master
+        id: ref
+        run: |
+          sha="$(git ls-remote "$LLAMA_CPP_UPSTREAM" refs/heads/master | cut -f1)"
+          [ -n "$sha" ] || { echo "could not resolve llama.cpp master" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: native-bundle
+          key: natives-cpu-${{ matrix.artifact }}-${{ matrix.container || 'host' }}-${{ steps.ref.outputs.sha }}-${{ hashFiles('scripts/build-llama.*', 'native/**', 'include/**') }}
+
+      - name: Build CPU natives (Linux / macOS)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        env:
+          LLAMA_CPP_FLAVOR: cpu
+          LLAMA_CPP_REF: ${{ steps.ref.outputs.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          DEST_DIR="$GITHUB_WORKSPACE/native-bundle" ./scripts/build-llama.sh
+
+      - name: Build CPU natives (Windows)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LLAMA_CPP_FLAVOR: cpu
+          LLAMA_CPP_REF: ${{ steps.ref.outputs.sha }}
+          DEST_DIR: ${{ github.workspace }}\native-bundle
+        run: ./scripts/build-llama.ps1
+
+      - run: ls -la native-bundle
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: native-bundle/
+
+  check:
+    needs: natives
+    uses: ./.github/workflows/native-check.yml
+    permissions:
+      contents: read
+      packages: read
+      actions: read

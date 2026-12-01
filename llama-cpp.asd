@@ -1,5 +1,5 @@
 (defsystem "llama-cpp"
-  :version "0.2.1"
+  :version "0.2.2"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
   :author "egao1980"
   :license "MIT"
@@ -11,7 +11,6 @@
                (:file "conditions")
                ;; $LLAMA_CPP_NATIVE, lib/<os>-<arch>-$LLAMA_CPP_FLAVOR/, native/ (overlay),
                ;; lib/<os>-<arch>/ (checkout). Dependencies first, each by absolute path.
-               ;; All optional: a checkout without natives still loads (LLAMA-AVAILABLE-P is NIL).
                ;; CUDA user-mode runtime (GPU overlays only). Never libcuda / nvcuda (driver).
                (:native-library "cudart" :versions ("12") :names (:windows ("cudart64_12.dll"))
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
@@ -19,30 +18,29 @@
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
                (:native-library "cublas" :versions ("12") :names (:windows ("cublas64_12.dll"))
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               ;; ggml core, then the backends this platform's overlay carries.
+               ;; ggml core. Linux / Windows backends (ggml-cpu-<variant>, ggml-cuda,
+               ;; ggml-vulkan) are GGML_BACKEND_DL modules, not components: LOAD-BACKENDS
+               ;; (ffi.lisp) loads them from libggml's directory at run time, and one
+               ;; whose driver is missing is skipped (llama-cpp#28). darwin links
+               ;; Metal + BLAS + CPU into libggml.
                (:native-library "ggml-base"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               (:native-library "ggml-cpu"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               (:native-library "ggml-cuda"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               (:native-library "ggml-vulkan"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
+                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/"))
                (:native-library "ggml-metal"
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
                (:native-library "ggml-blas"
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
                (:native-library "ggml"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
+                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/"))
+               ;; Required: a broken overlay fails at load, not at first use.
                (:native-library "llama"
-                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
+                :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/"))
                (:native-library "llamastack"
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/")
-                :system t :optional t)
+                :system t)
                (:file "ffi")
                (:file "api"))
   :in-order-to ((test-op (test-op "llama-cpp/tests")))
-  ;; Overlays: lib/<os>-<arch>/ per platform, from the :native-library components.
+  ;; Overlays: lib/<os>-<arch>/ per platform, every file in it (backend modules too).
   :properties (:cl-repo (:provides ("llama-cpp"))))
 
 (defsystem "llama-cpp/tests"

@@ -1,6 +1,9 @@
 # linux/amd64 overlay IS CUDA+Vulkan (packager keys os-arch only).
 # windows/amd64 overlay IS CUDA+Vulkan. linux/arm64 = CPU. darwin/arm64 = Metal.
-# Compile needs no GPU. Runtime needs a driver (NVIDIA for CUDA, any Vulkan ICD).
+# Compile needs no GPU. ggml's backends are runtime modules on linux/windows
+# (GGML_BACKEND_DL, llama-cpp#28): CUDA needs the NVIDIA driver, Vulkan an ICD,
+# and CPU needs neither. native-check loads every overlay on GPU-less hosts
+# before publish. workflow_dispatch with publish=false builds + checks only.
 name: Publish OCI Package
 
 on:
@@ -24,6 +27,11 @@ on:
         description: "Reuse native-windows-amd64 from this run id (skip GPU compile)"
         required: false
         default: ""
+      publish:
+        description: "Publish to the registry (false = build + native check only)"
+        required: false
+        type: boolean
+        default: true
 
 env:
   LLAMA_CPP_REF: master
@@ -61,6 +69,7 @@ jobs:
           test -e native-bundle/libllamastack.so
           test -e native-bundle/libggml-cuda.so
           test -e native-bundle/libggml-vulkan.so
+          ls native-bundle/libggml-cpu-*.so
           test -e native-bundle/libcudart.so.12
           test -e native-bundle/libcublasLt.so.12
           test -e native-bundle/libcublas.so.12
@@ -100,6 +109,8 @@ jobs:
           test -e native-bundle/libllamastack.so
           test -e native-bundle/libggml-cuda.so
           test -e native-bundle/libggml-vulkan.so
+          # Backend modules (llama-cpp#28): runs before that linked ggml-cuda.
+          ls native-bundle/libggml-cpu-*.so
           test -e native-bundle/libcudart.so.12
           if ls native-bundle/libcuda.so* >/dev/null 2>&1; then
             echo "refusing to publish libcuda (driver)" >&2
@@ -203,6 +214,7 @@ jobs:
             )) {
             if (-not (Test-Path "native-bundle\$n")) { throw "$n missing" }
           }
+          if (-not (Get-ChildItem native-bundle -Filter "ggml-cpu-*.dll")) { throw "no ggml-cpu-*.dll module" }
           if (Test-Path "native-bundle\nvcuda.dll") { throw "refusing to publish nvcuda.dll" }
           Get-ChildItem native-bundle | Format-Table Name, Length
       - uses: actions/upload-artifact@v6
@@ -230,6 +242,8 @@ jobs:
           test -e native-bundle/ggml-cuda.dll
           test -e native-bundle/ggml-vulkan.dll
           test -e native-bundle/cudart64_12.dll
+          # Backend modules (llama-cpp#28): runs before that linked ggml-cuda.
+          ls native-bundle/ggml-cpu-*.dll
           if [ -e native-bundle/nvcuda.dll ]; then
             echo "refusing to publish nvcuda.dll" >&2
             exit 1
@@ -261,6 +275,25 @@ jobs:
           [ -n "$V" ] || { echo "could not resolve package version" >&2; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
+  native-check:
+    needs:
+      - build-gpu-linux-amd64
+      - reuse-gpu-linux-amd64
+      - build-cpu
+      - build-gpu-windows
+      - reuse-gpu-windows
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.build-cpu.result == 'success' &&
+      (needs.build-gpu-linux-amd64.result == 'success' || needs.reuse-gpu-linux-amd64.result == 'success') &&
+      (needs.build-gpu-windows.result == 'success' || needs.reuse-gpu-windows.result == 'success')
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    uses: ./.github/workflows/native-check.yml
+
   publish:
     needs:
       - build-gpu-linux-amd64
@@ -268,11 +301,14 @@ jobs:
       - build-cpu
       - build-gpu-windows
       - reuse-gpu-windows
+      - native-check
       - resolve-version
     if: |
       always() &&
       !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish) &&
       needs.build-cpu.result == 'success' &&
+      needs.native-check.result == 'success' &&
       needs.resolve-version.result == 'success' &&
       (needs.build-gpu-linux-amd64.result == 'success' || needs.reuse-gpu-linux-amd64.result == 'success') &&
       (needs.build-gpu-windows.result == 'success' || needs.reuse-gpu-windows.result == 'success')

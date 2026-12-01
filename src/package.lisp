@@ -32,6 +32,7 @@
            #:parse-grammar
            #:free-grammar
            #:embed
-           #:free-live-handles))
+           #:free-live-handles
+           #:backend-names))
 
 (in-package #:llama-cpp)
