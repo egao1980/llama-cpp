@@ -20,7 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # ubuntu:24.04, like the published build (nvidia/cuda:*-ubuntu24.04):
+          # ubuntu-latest's glibc is newer than the overlay's GLIBC_2.38 floor.
           - runner: ubuntu-latest
+            container: ubuntu:24.04
             artifact: native-linux-amd64
           - runner: windows-2022
             artifact: native-windows-amd64
@@ -28,11 +31,19 @@ jobs:
             artifact: native-darwin-arm64
     name: natives (${{ matrix.artifact }})
     runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container && matrix.container || fromJSON('null') }}
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
     steps:
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake git ninja-build patchelf ca-certificates curl
+
       - uses: actions/checkout@v5
 
       - name: Resolve llama.cpp master
@@ -46,21 +57,16 @@ jobs:
         id: cache
         with:
           path: native-bundle
-          key: natives-cpu-${{ matrix.artifact }}-${{ steps.ref.outputs.sha }}-${{ hashFiles('scripts/build-llama.*', 'native/**', 'include/**') }}
-
-      - name: Install build deps (Linux)
-        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake git ninja-build patchelf
+          key: natives-cpu-${{ matrix.artifact }}-${{ matrix.container || 'host' }}-${{ steps.ref.outputs.sha }}-${{ hashFiles('scripts/build-llama.*', 'native/**', 'include/**') }}
 
       - name: Build CPU natives (Linux / macOS)
         if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
         env:
           LLAMA_CPP_FLAVOR: cpu
           LLAMA_CPP_REF: ${{ steps.ref.outputs.sha }}
-          DEST_DIR: ${{ github.workspace }}/native-bundle
-        run: ./scripts/build-llama.sh
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          DEST_DIR="$GITHUB_WORKSPACE/native-bundle" ./scripts/build-llama.sh
 
       - name: Build CPU natives (Windows)
         if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
