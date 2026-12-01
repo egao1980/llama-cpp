@@ -1,0 +1,100 @@
+# Load the natives this run built on hosts with no GPU, and run the test
+# suite against them with a 1 MB GGUF (llama-cpp#28).
+#
+# Callers upload native-<os>-<arch> artifacts in the same run first
+# (test.yml: CPU flavor; publish-oci.yml: the CUDA+Vulkan overlays). Each
+# artifact goes into the checkout's native/ directory, where an installed
+# overlay lives, so the .asd's required :native-library components load from
+# it. The Linux leg runs in ci-base: ubuntu:24.04 plus the Lisp toolchain, no
+# NVIDIA driver, no Vulkan loader, no libgomp. llama-cpp fails to load (and
+# the job fails) when libllamastack or every ggml backend is missing.
+name: native check
+
+on:
+  workflow_call:
+    inputs:
+      ci-image:
+        description: Linux job container (ubuntu:24.04 + ros/SBCL/cl-repo)
+        required: false
+        type: string
+        default: "ghcr.io/egao1980/cl-repository/ci-base:latest"
+
+jobs:
+  load:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            artifact: native-linux-amd64
+          - runner: windows-latest
+            artifact: native-windows-amd64
+          - runner: macos-latest
+            artifact: native-darwin-arm64
+    name: load (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ startsWith(matrix.runner, 'ubuntu') && inputs.ci-image || fromJSON('null') }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out with LF line endings
+        run: |
+          command -v git >/dev/null 2>&1 || exit 0
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: native
+
+      - name: Host has no GPU driver, Vulkan loader or OpenMP runtime
+        if: runner.os == 'Linux'
+        run: |
+          . /etc/os-release && echo "$PRETTY_NAME"
+          if ldconfig -p | grep -E 'libgomp\.so|libcuda\.so|libvulkan\.so|libnvidia'; then
+            echo "this leg must run without libgomp / libcuda / libvulkan" >&2
+            exit 1
+          fi
+          ls -la native
+
+      - name: Host has no NVIDIA driver
+        if: runner.os == 'Windows'
+        run: |
+          if [ -e /c/Windows/System32/nvcuda.dll ]; then
+            echo "nvcuda.dll present: not a CPU-only host" >&2
+            exit 1
+          fi
+          ls -la native
+
+      - name: Fetch a tiny GGUF
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stories260K.gguf" \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+          echo "LLAMA_CPP_TEST_MODEL=$RUNNER_TEMP/stories260K.gguf" >> "$GITHUB_ENV"
+
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: install
+          system: llama-cpp
+          sbcl-dynamic-space-mb: 4096
+
+      # Loads llama-cpp (required natives + LOAD-BACKENDS), then runs
+      # tests/: CPU backend registered, CPU inference on stories260K.
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: test
+          system: llama-cpp
+          sbcl-dynamic-space-mb: 4096

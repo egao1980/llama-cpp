@@ -3,6 +3,8 @@
 # Published linux/amd64 overlay is CUDA+Vulkan (flavor=gpu). CPU/cuda/vulkan-only
 # on that pair are local: lib/linux-amd64-<flavor>/. linux/arm64 = CPU.
 # darwin = Metal. Windows → build-llama.ps1 (published = CUDA+Vulkan).
+# Linux backends (CPU variants, CUDA, Vulkan) are GGML_BACKEND_DL modules,
+# loaded at run time; a missing driver only drops that backend (llama-cpp#28).
 # Env: LLAMA_CPP_REF, LLAMA_CPP_FLAVOR=cpu|cuda|vulkan|gpu,
 #      LLAMA_CPP_CUDA_ARCHITECTURES, DEST_DIR, JOBS, LLAMA_CPP_SKIP_CMAKE=1
 set -euo pipefail
@@ -86,8 +88,6 @@ if [[ "${LLAMA_CPP_SKIP_CMAKE:-}" != "1" ]]; then
   cmake_args=(
     -DCMAKE_BUILD_TYPE=Release
     -DBUILD_SHARED_LIBS=ON
-    # Backends link libggml-base; they are not a second dlopen of ggml.
-    -DGGML_BACKEND_DL=OFF
     -DGGML_NATIVE=OFF
     -DGGML_HIP=OFF
     -DLLAMA_BUILD_TESTS=OFF
@@ -107,6 +107,22 @@ if [[ "${LLAMA_CPP_SKIP_CMAKE:-}" != "1" ]]; then
     cmake_args+=(-DGGML_VULKAN=ON)
   else
     cmake_args+=(-DGGML_VULKAN=OFF)
+  fi
+  if [[ "$os" == "linux" ]]; then
+    # llama-cpp#28: libggml links only libggml-base. CPU / CUDA / Vulkan are
+    # modules that ggml_backend_load_all_from_path dlopens at run time (the
+    # Lisp side calls it on the overlay directory), so a host without the
+    # NVIDIA driver or a Vulkan loader still gets the CPU backend.
+    # No OpenMP: ggml's own threadpool, and no libgomp.so.1 to ship.
+    cmake_args+=(-DGGML_BACKEND_DL=ON -DGGML_OPENMP=OFF)
+    if [[ "$arch" == "amd64" ]]; then
+      # libggml-cpu-<x64|sse42|haswell|skylakex|...>.so; the best one that
+      # this CPU supports wins.
+      cmake_args+=(-DGGML_CPU_ALL_VARIANTS=ON)
+    fi
+  else
+    # darwin links Metal + BLAS + CPU into libggml: no driver to miss.
+    cmake_args+=(-DGGML_BACKEND_DL=OFF)
   fi
   if [[ "$os" == "darwin" ]]; then
     cmake_args+=(
@@ -264,6 +280,25 @@ if [[ "$os" == "linux" ]] && command -v patchelf >/dev/null; then
     [[ -f "$f" && ! -L "$f" ]] || continue
     patchelf --set-rpath '$ORIGIN' "$f"
   done
+fi
+
+if [[ "$os" == "linux" ]]; then
+  # Backends are modules (llama-cpp#28): libggml must not NEED any of them,
+  # and there must be a CPU module for ggml_backend_load_all_from_path.
+  if ! compgen -G "$OUT/libggml-cpu*.so" >/dev/null; then
+    echo "no libggml-cpu*.so module in $OUT" >&2
+    ls -la "$OUT" >&2
+    exit 1
+  fi
+  if command -v readelf >/dev/null; then
+    for f in "$OUT"/libggml.so* "$OUT"/libllama.so* "$SHIM_OUT"; do
+      [[ -f "$f" ]] || continue
+      if readelf -d "$f" | grep -E 'NEEDED.*(ggml-(cpu|cuda|vulkan)|libgomp|libcuda\.so|libvulkan)'; then
+        echo "$f links a backend / driver / OpenMP; expected ggml-base only" >&2
+        exit 1
+      fi
+    done
+  fi
 fi
 
 if ((want_cuda)); then

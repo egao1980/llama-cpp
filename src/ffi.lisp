@@ -26,10 +26,54 @@
   (grammar-root :pointer)
   (parsed :pointer))
 
+(defmacro %with-foreign-floats (&body body)
+  "ggml/Metal + L2 produce denormals/inexacts; SBCL traps those as conditions.
+The ggml backend registry initializes Metal on first use (LOAD-BACKENDS)."
+  `(#+sbcl sb-int:with-float-traps-masked
+    #+sbcl (:underflow :overflow :inexact :invalid :divide-by-zero)
+    #-sbcl progn
+    ,@body))
+
 (defvar *llama-loaded* nil)
 
+;;; ggml backend registry (libggml, loaded above as the "ggml" component).
+(defcfun ("ggml_backend_reg_count" %backend-reg-count) :size)
+(defcfun ("ggml_backend_reg_get" %backend-reg-get) :pointer
+  (index :size))
+(defcfun ("ggml_backend_reg_name" %backend-reg-name) :string
+  (reg :pointer))
+(defcfun ("ggml_backend_load_all_from_path" %backend-load-all-from-path) :void
+  (dir-path :string))
+
+(defun backend-names ()
+  "Names of the registered ggml backends, e.g. (\"CUDA\" \"Vulkan\" \"CPU\")."
+  (%with-foreign-floats
+    (loop for i below (%backend-reg-count)
+          collect (%backend-reg-name (%backend-reg-get i)))))
+
+(defun load-backends ()
+  "Register the ggml backends. Linux and Windows natives are built with
+GGML_BACKEND_DL (llama-cpp#28): libggml links only ggml-base, and the CPU
+variants, CUDA and Vulkan are modules next to it. Load every module from
+libggml's directory; one whose driver is absent (libcuda, nvcuda, a Vulkan
+loader) is skipped by ggml. darwin links its backends into libggml, so the
+registry is already populated there and nothing is loaded. Signals
+LLAMA-NOT-LOADED when no backend at all is registered."
+  (%with-foreign-floats
+    (when (zerop (%backend-reg-count))
+      (let ((ggml (asdf-native:library-loaded-path "llama-cpp" "ggml")))
+        (unless ggml
+          (error 'llama-not-loaded :message "libggml not loaded; cannot load ggml backends"))
+        (%backend-load-all-from-path
+         (uiop:native-namestring (uiop:pathname-directory-pathname ggml)))))
+    (when (zerop (%backend-reg-count))
+      (error 'llama-not-loaded
+             :message "no ggml backend loaded (no ggml-cpu module next to libggml)"))
+    (backend-names)))
+
 (defun load-llama ()
-  "Load libllamastack and its ggml/CUDA dependencies. Idempotent.
+  "Load libllamastack and its ggml/CUDA dependencies, then the ggml backend
+modules next to libggml (LOAD-BACKENDS). Idempotent.
 ASDF load already ran the :native-library components (llama-cpp.asd); this
 retries the missing ones, e.g. when LLAMA_CPP_NATIVE was set after load, and
 signals LLAMA-NOT-LOADED while libllamastack is still absent."
@@ -41,6 +85,7 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
     (unless (asdf-native:library-loaded-path "llama-cpp" "llamastack")
       (error 'llama-not-loaded
              :message "libllamastack not found (LLAMA_CPP_NATIVE, native/, lib/<os>-<arch>/)"))
+    (load-backends)
     (setf *llama-loaded* t)
     (let ((abi (ignore-errors (%abi-version))))
       (when (and abi (/= abi +llama-stack-abi-version+))
@@ -149,9 +194,7 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
        (let ((p (ignore-errors (foreign-symbol-pointer "llama_stack_guard_selftest"))))
          (and p (not (null-pointer-p p))))))
 
-;;; Soft auto-load: overlay consumers get the lib; CI without natives still loads.
+;;; Load at ASDF load: libllamastack and at least one ggml backend, or an error
+;;; (llama-cpp#28: the natives are required, a broken overlay fails here).
 (eval-when (:load-toplevel :execute)
-  (handler-case (load-llama)
-    (error (e)
-      (warn "llama-cpp: libllamastack not loaded (~a). Set LLAMA_CPP_NATIVE or build scripts/build-llama.sh."
-            e))))
+  (load-llama))

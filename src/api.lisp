@@ -22,13 +22,6 @@
            :status status
            :message (format nil "~a: ~a" op (or (%last-error) status)))))
 
-(defmacro %with-foreign-floats (&body body)
-  "ggml/Metal + L2 produce denormals/inexacts; SBCL traps those as conditions."
-  `(#+sbcl sb-int:with-float-traps-masked
-    #+sbcl (:underflow :overflow :inexact :invalid :divide-by-zero)
-    #-sbcl progn
-    ,@body))
-
 (defvar *live-pointers*
   (make-hash-table :test 'eql #+sbcl :synchronized #+sbcl t)
   "Address → (kind . weak pointer to the Lisp handle) for every native engine

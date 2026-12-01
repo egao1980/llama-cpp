@@ -1,6 +1,9 @@
 # Build ggml-org/llama.cpp shared libs + llamastack.dll into lib/windows-amd64/.
 # Published windows/amd64 overlay is CUDA+Vulkan (flavor=gpu). cpu/cuda/vulkan-only
 # are local: lib/windows-amd64-<flavor>/.
+# Backends (ggml-cpu-<variant>, ggml-cuda, ggml-vulkan) are GGML_BACKEND_DL
+# modules: ggml.dll imports only ggml-base.dll, and the Lisp side loads the
+# modules at run time, so a host without nvcuda.dll still gets CPU (llama-cpp#28).
 # Env: LLAMA_CPP_REF, LLAMA_CPP_FLAVOR=cpu|cuda|vulkan|gpu,
 #      LLAMA_CPP_CUDA_ARCHITECTURES, DEST_DIR, JOBS
 $ErrorActionPreference = "Stop"
@@ -90,6 +93,9 @@ $cmakeArgs = @(
     "-DCMAKE_BUILD_TYPE=Release",
     "-DBUILD_SHARED_LIBS=ON",
     "-DGGML_NATIVE=OFF",
+    "-DGGML_BACKEND_DL=ON",
+    "-DGGML_CPU_ALL_VARIANTS=ON",
+    "-DGGML_OPENMP=OFF",
     "-DGGML_CUDA=$cudaOn",
     "-DGGML_VULKAN=$vulkanOn",
     "-DGGML_METAL=OFF",
@@ -122,28 +128,30 @@ if ($LASTEXITCODE -ne 0) { throw "cmake build failed: $LASTEXITCODE" }
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
-$want = [System.Collections.Generic.List[string]]@("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll")
-if ($WantCuda) { [void]$want.Add("ggml-cuda.dll") }
-if ($WantVulkan) { [void]$want.Add("ggml-vulkan.dll") }
-$dlls = Get-ChildItem -Path $Build -Recurse -File |
+# llama.dll + ggml*.dll from the build tree: ggml, ggml-base and every backend
+# module (ggml-cpu-<variant>.dll, ggml-cuda.dll, ggml-vulkan.dll).
+$dlls = Get-ChildItem -Path $Build -Recurse -File -Filter *.dll |
     Where-Object {
-        $_.Name -in $want -and
+        ($_.Name -eq "llama.dll" -or $_.Name -like "ggml*.dll") -and
         $_.FullName -notmatch '[\\/](?:_deps|third_party|CMakeFiles)[\\/]'
     }
-if (-not ($dlls | Where-Object { $_.Name -eq "llama.dll" })) {
-    Get-ChildItem -Path $Build -Recurse -File -Filter "*llama*" | Select-Object -First 40 FullName
-    throw "llama.dll not found under $Build"
-}
+$want = [System.Collections.Generic.List[string]]@("llama.dll", "ggml.dll", "ggml-base.dll")
+if ($WantCuda) { [void]$want.Add("ggml-cuda.dll") }
+if ($WantVulkan) { [void]$want.Add("ggml-vulkan.dll") }
 foreach ($need in $want) {
     if (-not ($dlls | Where-Object { $_.Name -eq $need })) {
+        Get-ChildItem -Path $Build -Recurse -File -Filter "*.dll" | Select-Object -First 40 FullName
         throw "$need not found under $Build"
     }
+}
+if (-not ($dlls | Where-Object { $_.Name -like "ggml-cpu*.dll" })) {
+    throw "no ggml-cpu*.dll backend module under $Build"
 }
 foreach ($dll in $dlls) {
     Copy-Item $dll.FullName (Join-Path $Out $dll.Name) -Force
 }
 # Ninja puts llama.lib under src/, not next to bin/llama.dll (VS did).
-$libNames = @($want | ForEach-Object { [IO.Path]::ChangeExtension($_, ".lib") })
+$libNames = @("llama.lib", "ggml.lib", "ggml-base.lib")
 Get-ChildItem -Path $Build -Recurse -File |
     Where-Object {
         $_.Name -in $libNames -and

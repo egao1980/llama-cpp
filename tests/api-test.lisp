@@ -6,6 +6,13 @@
 (deftest available-p-does-not-crash
   (ok (member (llama-cpp:llama-available-p) '(t nil))))
 
+;;; llama-cpp#28: natives are required, and the CPU backend registers on a host
+;;; with no GPU driver (Linux / Windows load it as a GGML_BACKEND_DL module).
+(deftest natives-loaded-with-cpu-backend
+  (ok (llama-cpp:llama-available-p))
+  (ok (member "CPU" (llama-cpp:backend-names) :test #'string-equal)
+      (format nil "backends: ~s" (llama-cpp:backend-names))))
+
 (deftest load-engine-without-model
   (if (llama-cpp:llama-available-p)
       (ok (signals (llama-cpp:load-engine :model-path nil)
