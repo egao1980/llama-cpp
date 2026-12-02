@@ -146,6 +146,29 @@
                    (foreign-slot-value out '(:struct llama-stack-embedding-result) 'values))
             (%embedding-result-free out)))))))
 
+(defun %engine-model (engine)
+  "ENGINE's llama_model *. libllamastack's engine struct (native/llama-stack.cpp)
+   starts with that pointer; the shim keeps it first."
+  (let ((ptr (engine-pointer engine)))
+    (if (or (engine-freed-p engine) (null-pointer-p ptr))
+        (error 'llama-error :message "engine has been freed")
+        (mem-ref ptr :pointer))))
+
+(defun model-chat-template (engine &key name)
+  "The Jinja chat template stored in ENGINE's GGUF: tokenizer.chat_template,
+   or tokenizer.chat_template.NAME for a named one (e.g. \"tool_use\").
+   → the raw template string, or NIL when the model has none.
+   Bound to llama.cpp's llama_model_chat_template (libllama); rendering is
+   left to the caller (llama-cpp#16)."
+  (let* ((model (%engine-model (ensure-engine engine)))
+         (src (if name
+                  (with-foreign-string (n name)
+                    (%model-chat-template model n))
+                  (%model-chat-template model (null-pointer)))))
+    (if (null-pointer-p src)
+        nil
+        (foreign-string-to-lisp src))))
+
 (defclass llama-grammar ()
   ((pointer :initarg :pointer :accessor grammar-pointer)
    (freed :initform nil :accessor grammar-freed-p)))
