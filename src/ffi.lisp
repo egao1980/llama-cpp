@@ -154,6 +154,11 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
 (defcfun ("llama_stack_guard_selftest" %guard-selftest) llama-stack-status
   (kind :int32))
 
+;;; libllama (llama.h), not the shim: no ABI change (llama-cpp#16).
+(defcfun ("llama_model_chat_template" %model-chat-template) :pointer
+  (model :pointer)
+  (name :pointer))
+
 (defvar *on-token-fn* nil)
 (defvar *on-token-error* nil)
 

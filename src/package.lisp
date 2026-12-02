@@ -33,6 +33,7 @@
            #:free-grammar
            #:embed
            #:free-live-handles
-           #:backend-names))
+           #:backend-names
+           #:model-chat-template))
 
 (in-package #:llama-cpp)
