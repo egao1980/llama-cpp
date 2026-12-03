@@ -169,6 +169,51 @@
         nil
         (foreign-string-to-lisp src))))
 
+;;; Special tokens (llama-cpp#16): what a chat template gets as bos_token /
+;;; eos_token, and whether tokenizing a prompt adds them, so a caller that
+;;; renders the template can drop a BOS the template already wrote (llama.cpp's
+;;; common_chat_templates_init / common_chat_template_direct_apply do the same).
+;;; All libllama calls; no shim ABI change.
+
+(defun %engine-vocab (engine)
+  (%model-get-vocab (%engine-model (ensure-engine engine))))
+
+(defun %token-piece (vocab token)
+  "TOKEN's text with special tokens rendered (llama.cpp's common_token_to_piece
+   with special = true), or NIL for LLAMA_TOKEN_NULL (-1)."
+  (when (>= token 0)
+    (flet ((try (size)
+             (with-foreign-object (buf :char size)
+               (let ((n (%token-to-piece vocab token buf size 0 1)))
+                 (if (minusp n)
+                     (- n)
+                     (foreign-string-to-lisp buf :count n))))))
+      (let ((r (try 64)))
+        (if (integerp r) (try r) r)))))
+
+(defun model-bos-token (engine)
+  "The text of ENGINE's beginning-of-sequence token (\"<s>\",
+   \"<|begin_of_text|>\", ...), or NIL when the vocabulary has none.
+   libllama's llama_vocab_bos + llama_token_to_piece."
+  (let ((vocab (%engine-vocab engine)))
+    (%token-piece vocab (%vocab-bos vocab))))
+
+(defun model-eos-token (engine)
+  "The text of ENGINE's end-of-sequence token (\"</s>\", \"<|im_end|>\", ...),
+   or NIL when the vocabulary has none. libllama's llama_vocab_eos."
+  (let ((vocab (%engine-vocab engine)))
+    (%token-piece vocab (%vocab-eos vocab))))
+
+(defun model-adds-bos-p (engine)
+  "True when tokenizing a prompt for ENGINE prepends BOS
+   (llama_vocab_get_add_bos). COMPLETE tokenizes with add_special = true."
+  (/= 0 (logand #xff (%vocab-get-add-bos (%engine-vocab engine)))))
+
+(defun model-adds-eos-p (engine)
+  "True when tokenizing a prompt for ENGINE appends EOS
+   (llama_vocab_get_add_eos)."
+  (/= 0 (logand #xff (%vocab-get-add-eos (%engine-vocab engine)))))
+
 (defclass llama-grammar ()
   ((pointer :initarg :pointer :accessor grammar-pointer)
    (freed :initform nil :accessor grammar-freed-p)))

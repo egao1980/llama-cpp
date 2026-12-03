@@ -158,6 +158,25 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
 (defcfun ("llama_model_chat_template" %model-chat-template) :pointer
   (model :pointer)
   (name :pointer))
+;;; libllama vocabulary (llama.h), no ABI change (llama-cpp#16). C bool is one
+;;; byte in every ABI we ship; it travels as :uint8 and the Lisp side masks it.
+(defcfun ("llama_model_get_vocab" %model-get-vocab) :pointer
+  (model :pointer))
+(defcfun ("llama_vocab_bos" %vocab-bos) :int32
+  (vocab :pointer))
+(defcfun ("llama_vocab_eos" %vocab-eos) :int32
+  (vocab :pointer))
+(defcfun ("llama_vocab_get_add_bos" %vocab-get-add-bos) :uint8
+  (vocab :pointer))
+(defcfun ("llama_vocab_get_add_eos" %vocab-get-add-eos) :uint8
+  (vocab :pointer))
+(defcfun ("llama_token_to_piece" %token-to-piece) :int32
+  (vocab :pointer)
+  (token :int32)
+  (buf :pointer)
+  (length :int32)
+  (lstrip :int32)
+  (special :uint8))
 
 (defvar *on-token-fn* nil)
 (defvar *on-token-error* nil)
