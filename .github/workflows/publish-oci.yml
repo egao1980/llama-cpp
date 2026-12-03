@@ -122,7 +122,21 @@ jobs:
           name: native-linux-amd64
           path: native-bundle/
 
+  # macOS: self-hosted first, hosted when the Mac is away (llama-cpp#35,
+  # cl-repository#253). scripts/build-llama.sh pins arm64 and
+  # MACOSX_DEPLOYMENT_TARGET, so both build the same overlay.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   build-cpu:
+    needs: route
     strategy:
       fail-fast: false
       matrix:
@@ -133,7 +147,7 @@ jobs:
           - os: darwin
             arch: arm64
             runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
     timeout-minutes: 180
     permissions:
       contents: read
@@ -147,7 +161,8 @@ jobs:
           sudo apt-get install -y build-essential cmake git curl ninja-build patchelf
       - name: Install build deps (macOS)
         if: matrix.os == 'darwin'
-        run: brew install cmake ninja || true
+        # The self-hosted Mac has them (gha-jit-dispatcher.sh install checks).
+        run: command -v cmake >/dev/null && command -v ninja >/dev/null || brew install cmake ninja || true
       - name: Build libllamastack (CPU / Metal)
         env:
           LLAMA_CPP_FLAVOR: cpu
