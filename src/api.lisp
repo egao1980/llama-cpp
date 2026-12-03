@@ -147,12 +147,15 @@
             (%embedding-result-free out)))))))
 
 (defun %engine-model (engine)
-  "ENGINE's llama_model *. libllamastack's engine struct (native/llama-stack.cpp)
-   starts with that pointer; the shim keeps it first."
+  "ENGINE's llama_model *, from the shim's llama_stack_model (ABI 5,
+   llama-cpp#31)."
   (let ((ptr (engine-pointer engine)))
     (if (or (engine-freed-p engine) (null-pointer-p ptr))
         (error 'llama-error :message "engine has been freed")
-        (mem-ref ptr :pointer))))
+        (let ((model (%stack-model ptr)))
+          (if (null-pointer-p model)
+              (error 'llama-error :message "engine has no model")
+              model)))))
 
 (defun model-chat-template (engine &key name)
   "The Jinja chat template stored in ENGINE's GGUF: tokenizer.chat_template,
@@ -173,7 +176,7 @@
 ;;; eos_token, and whether tokenizing a prompt adds them, so a caller that
 ;;; renders the template can drop a BOS the template already wrote (llama.cpp's
 ;;; common_chat_templates_init / common_chat_template_direct_apply do the same).
-;;; All libllama calls; no shim ABI change.
+;;; libllama calls on the model from llama_stack_model (ABI 5, llama-cpp#31).
 
 (defun %engine-vocab (engine)
   (%model-get-vocab (%engine-model (ensure-engine engine))))

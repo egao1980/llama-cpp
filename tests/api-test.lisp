@@ -1,7 +1,17 @@
 (in-package #:llama-cpp/tests)
 
 (deftest abi-pin
-  (ok (= 4 llama-cpp:+llama-stack-abi-version+)))
+  (ok (= 5 llama-cpp:+llama-stack-abi-version+)))
+
+;;; llama-cpp#31: the loaded shim passes the load-time ABI check and exports
+;;; llama_stack_model, which MODEL-CHAT-TEMPLATE and the vocabulary calls use.
+(deftest abi-check-passes
+  (ok (llama-cpp:llama-available-p))
+  (ok (= llama-cpp:+llama-stack-abi-version+ (llama-cpp:llama-abi-version)))
+  (ok (= (llama-cpp:llama-abi-version) (llama-cpp::check-abi)))
+  (let ((p (cffi:foreign-symbol-pointer "llama_stack_model")))
+    (ok (and p (not (cffi:null-pointer-p p)))
+        "libllamastack exports llama_stack_model")))
 
 (deftest available-p-does-not-crash
   (ok (member (llama-cpp:llama-available-p) '(t nil))))

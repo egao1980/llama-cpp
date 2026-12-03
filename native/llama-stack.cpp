@@ -620,6 +620,10 @@ void llama_stack_free(llama_stack_engine *engine) {
     std::free(engine);
 }
 
+const llama_model *llama_stack_model(const llama_stack_engine *engine) {
+    return engine ? engine->model : nullptr;
+}
+
 llama_stack_status llama_stack_embed(llama_stack_engine *engine, const char **texts,
                                      int32_t n_texts, llama_stack_embedding_result *out) {
     return guard([&]() { return embed_impl(engine, texts, n_texts, out); });

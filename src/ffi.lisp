@@ -1,6 +1,8 @@
 (in-package #:llama-cpp)
 
-(defconstant +llama-stack-abi-version+ 4)
+(defconstant +llama-stack-abi-version+ 5
+  "The libllamastack ABI this binding needs (include/llama-stack.h). ABI 5
+adds llama_stack_model (llama-cpp#31). LOAD-LLAMA refuses an older shim.")
 
 (defcenum llama-stack-status
   (:ok 0)
@@ -71,12 +73,41 @@ LLAMA-NOT-LOADED when no backend at all is registered."
              :message "no ggml backend loaded (no ggml-cpu module next to libggml)"))
     (backend-names)))
 
+(defun %export-present-p (name)
+  (let ((p (ignore-errors (foreign-symbol-pointer name))))
+    (and p (not (null-pointer-p p)))))
+
+(defun check-abi ()
+  "Signal LLAMA-NOT-LOADED unless the loaded libllamastack speaks ABI
++LLAMA-STACK-ABI-VERSION+ or newer and exports llama_stack_model (ABI 5,
+llama-cpp#31). A newer ABI only warns: the shim's ABI grows by additions.
+→ the shim's ABI version."
+  (let ((abi (and (%export-present-p "llama_stack_abi_version")
+                  (%abi-version))))
+    (cond ((null abi)
+           (error 'llama-not-loaded
+                  :message "libllamastack exports no llama_stack_abi_version"))
+          ((< abi +llama-stack-abi-version+)
+           (error 'llama-not-loaded
+                  :message (format nil "libllamastack ABI ~a, this binding needs ~a ~
+                                        (natives older than the Lisp side: reinstall ~
+                                        llama-cpp or rebuild with scripts/build-llama.sh)"
+                                   abi +llama-stack-abi-version+)))
+          ((> abi +llama-stack-abi-version+)
+           (warn "libllamastack ABI ~a is newer than the binding's ~a"
+                 abi +llama-stack-abi-version+)))
+    (unless (%export-present-p "llama_stack_model")
+      (error 'llama-not-loaded
+             :message (format nil "libllamastack ABI ~a exports no llama_stack_model" abi)))
+    abi))
+
 (defun load-llama ()
   "Load libllamastack and its ggml/CUDA dependencies, then the ggml backend
-modules next to libggml (LOAD-BACKENDS). Idempotent.
+modules next to libggml (LOAD-BACKENDS), and check the shim's ABI
+(CHECK-ABI). Idempotent.
 ASDF load already ran the :native-library components (llama-cpp.asd); this
 retries the missing ones, e.g. when LLAMA_CPP_NATIVE was set after load, and
-signals LLAMA-NOT-LOADED while libllamastack is still absent."
+signals LLAMA-NOT-LOADED while libllamastack is still absent or too old."
   (unless *llama-loaded*
     (dolist (c (asdf:component-children (asdf:find-system "llama-cpp")))
       (when (typep c 'asdf-native:native-library)
@@ -85,11 +116,9 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
     (unless (asdf-native:library-loaded-path "llama-cpp" "llamastack")
       (error 'llama-not-loaded
              :message "libllamastack not found (LLAMA_CPP_NATIVE, native/, lib/<os>-<arch>/)"))
+    (check-abi)
     (load-backends)
-    (setf *llama-loaded* t)
-    (let ((abi (ignore-errors (%abi-version))))
-      (when (and abi (/= abi +llama-stack-abi-version+))
-        (warn "libllamastack ABI ~a != pinned header ~a" abi +llama-stack-abi-version+))))
+    (setf *llama-loaded* t))
   t)
 
 (defun llama-available-p ()
@@ -154,11 +183,16 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent."
 (defcfun ("llama_stack_guard_selftest" %guard-selftest) llama-stack-status
   (kind :int32))
 
-;;; libllama (llama.h), not the shim: no ABI change (llama-cpp#16).
+;;; ABI 5 (llama-cpp#31): the engine's llama_model *, for the libllama model
+;;; and vocabulary calls below. CHECK-ABI makes sure it is exported.
+(defcfun ("llama_stack_model" %stack-model) :pointer
+  (engine :pointer))
+
+;;; libllama (llama.h) on the model from %STACK-MODEL (llama-cpp#16, #31).
 (defcfun ("llama_model_chat_template" %model-chat-template) :pointer
   (model :pointer)
   (name :pointer))
-;;; libllama vocabulary (llama.h), no ABI change (llama-cpp#16). C bool is one
+;;; libllama vocabulary (llama.h) (llama-cpp#16). C bool is one
 ;;; byte in every ABI we ship; it travels as :uint8 and the Lisp side masks it.
 (defcfun ("llama_model_get_vocab" %model-get-vocab) :pointer
   (model :pointer))
