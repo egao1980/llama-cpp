@@ -15,11 +15,21 @@ on:
 
 jobs:
   # Which input changes rebuild which published overlay (llama-cpp#33).
+  # Windows: a CRLF checkout must hash as the committed blobs.
   native-inputs:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
-      - run: shellcheck scripts/native-inputs.sh scripts/reuse-natives.sh tests/native-inputs-test.sh
+      - if: runner.os == 'Linux'
+        run: shellcheck scripts/native-inputs.sh scripts/reuse-natives.sh tests/native-inputs-test.sh
+      - run: git config --get core.autocrlf || true
       - run: ./tests/native-inputs-test.sh
 
   # macOS: the self-hosted Mac first, hosted macOS when it is away, for a

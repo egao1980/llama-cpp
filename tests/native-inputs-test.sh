@@ -64,5 +64,19 @@ fresh linux-amd64;   edit scripts/native-inputs.env 's/^VULKAN_VERSION=.*/VULKAN
 fresh windows-amd64; echo '# x' >> "$T/root/scripts/install-cuda-windows.ps1"; expect miss windows-amd64 "CUDA redist (Windows)"
 fresh linux-amd64;   echo '# x' >> "$T/root/scripts/stage-cuda-runtime.sh"; expect miss linux-amd64 "CUDA runtime staging"
 
+# The listing hashes files as committed blobs, so a CRLF checkout (Windows
+# autocrlf) stamps the same hash as Linux. Checked on a clean checkout.
+if git -C "$HERE" rev-parse HEAD >/dev/null 2>&1 && git -C "$HERE" diff --quiet HEAD; then
+  for ov in linux-amd64 windows-amd64 linux-arm64 darwin-arm64; do
+    while read -r _ blob f; do
+      if [[ "$blob" == "$(git -C "$HERE" rev-parse "HEAD:$f")" ]]; then
+        echo "ok   $ov $f hashes as its committed blob"
+      else
+        echo "FAIL $ov $f: $blob is not HEAD:$f"; fails=$((fails + 1))
+      fi
+    done < <("$HERE/scripts/native-inputs.sh" list "$ov" | grep '^file ')
+  done
+fi
+
 if ((fails)); then echo "$fails failed"; exit 1; fi
 echo "all passed"
