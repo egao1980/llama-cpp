@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # the self-hosted Mac fallback (cl-repository#242)
+  labels:
+    - cl-fallback

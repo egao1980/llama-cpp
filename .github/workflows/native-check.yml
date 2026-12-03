@@ -35,6 +35,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ startsWith(matrix.runner, 'ubuntu') && inputs.ci-image || fromJSON('null') }}
     timeout-minutes: 60
+    # A macOS leg that never gets a hosted runner is cancelled by GitHub
+    # (cl-repository#247). There the self-hosted Mac takes over (load-macos-
+    # self-hosted below), so the cancellation does not fail the run;
+    # macos-starved fails it when a macOS leg that ran failed.
+    continue-on-error: >-
+      ${{ matrix.runner == 'macos-latest' && vars.SELF_HOSTED_MACOS != 'false'
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == github.repository) }}
     defaults:
       run:
         shell: bash
@@ -93,6 +101,91 @@ jobs:
 
       # Loads llama-cpp (required natives + LOAD-BACKENDS), then runs
       # tests/: CPU backend registered, CPU inference on stories260K.
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: test
+          system: llama-cpp
+          sbcl-dynamic-space-mb: 4096
+
+  # Same fallback as cl-repository's test-system.yml (cl-repository#242,
+  # #247): when the hosted macOS leg ended with no runner, load the darwin
+  # natives on the self-hosted Mac (label cl-fallback; the lisp-workspace JIT
+  # dispatcher starts a runner for it). Off with SELF_HOSTED_MACOS=false.
+  # Never for a pull request from a fork.
+  macos-starved:
+    needs: load
+    if: >-
+      always() && vars.SELF_HOSTED_MACOS != 'false'
+      && (github.event_name != 'pull_request'
+          || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      starved: ${{ steps.check.outputs.starved }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100") \
+            || { echo "::error::cannot list this run's jobs; macOS result unknown"; exit 1; }
+          legs=$(printf '%s' "$jobs" | jq -c '[.jobs[] | select(.name | endswith("load (native-darwin-arm64)"))
+                                                  | {name, conclusion, runner: (.runner_name // ""), steps: (.steps // [] | length)}]')
+          echo "macOS legs: $legs"
+          starved=$(printf '%s' "$legs" | jq '[.[] | select(.runner == "" and .steps == 0
+                                                  and (.conclusion == "cancelled" or .conclusion == "failure"))] | length')
+          broken=$(printf '%s' "$legs" | jq '[.[] | select((.runner != "" or .steps > 0)
+                                                  and .conclusion != "success" and .conclusion != "skipped")] | length')
+          echo "macOS legs with no runner: $starved; failed on a runner: $broken"
+          echo "starved=$([ "$starved" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ "$broken" -gt 0 ]; then
+            echo "::error::the hosted macOS leg failed"
+            exit 1
+          fi
+
+  load-macos-self-hosted:
+    needs: macos-starved
+    if: ${{ !cancelled() && needs.macos-starved.outputs.starved == 'true' }}
+    name: load (native-darwin-arm64, self-hosted)
+    runs-on: [self-hosted, macOS, ARM64, cl-fallback]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out with LF line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: native-darwin-arm64
+          path: native
+
+      - name: Fetch a tiny GGUF
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stories260K.gguf" \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+          echo "LLAMA_CPP_TEST_MODEL=$RUNNER_TEMP/stories260K.gguf" >> "$GITHUB_ENV"
+
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: install
+          system: llama-cpp
+          sbcl-dynamic-space-mb: 4096
+
       - uses: egao1980/cl-repository/.github/actions/ci@main
         with:
           phase: test
