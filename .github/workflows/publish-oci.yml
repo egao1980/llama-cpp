@@ -4,6 +4,15 @@
 # (GGML_BACKEND_DL, llama-cpp#28): CUDA needs the NVIDIA driver, Vulkan an ICD,
 # and CPU needs neither. native-check loads every overlay on GPU-less hosts
 # before publish. workflow_dispatch with publish=false builds + checks only.
+#
+# Natives are rebuilt only when their inputs change (llama-cpp#33). The
+# reuse job takes each overlay from the last published version and keeps
+# it when scripts/native-inputs.sh verify passes: the overlay's
+# native-inputs.txt (stamped at build time, published inside the overlay)
+# carries the same input hash (llama.cpp sha, shim + ABI header, build
+# scripts, toolchain keys of scripts/native-inputs.env) and every file's
+# sha256 matches. Otherwise that overlay is built. A Lisp-only release
+# builds nothing. rebuild_natives=true builds every overlay.
 name: Publish OCI Package
 
 on:
@@ -19,14 +28,20 @@ on:
         description: "OCI registry"
         required: false
         default: "ghcr.io"
-      reuse_gpu_linux_run:
-        description: "Reuse native-linux-amd64 from this run id (skip GPU compile)"
+      rebuild_natives:
+        description: "Build every overlay, reusing nothing"
+        required: false
+        type: boolean
+        default: false
+      reuse_run:
+        description: "Take reusable natives from this run id's native-* artifacts, not the last published version"
         required: false
         default: ""
-      reuse_gpu_windows_run:
-        description: "Reuse native-windows-amd64 from this run id (skip GPU compile)"
+      trust_reuse_run:
+        description: "Take reuse_run artifacts without native-inputs.txt as is (built before llama-cpp#33; you vouch the inputs match)"
         required: false
-        default: ""
+        type: boolean
+        default: false
       publish:
         description: "Publish to the registry (false = build + native check only)"
         required: false
@@ -34,17 +49,100 @@ on:
         default: true
 
 env:
-  LLAMA_CPP_REF: master
-  VULKAN_VERSION: "1.4.357.0"
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
+  # Build inputs from scripts/native-inputs.env, for the build jobs.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      llama-cpp-ref: ${{ steps.env.outputs.llama-cpp-ref }}
+      cuda-architectures: ${{ steps.env.outputs.cuda-architectures }}
+      cuda-linux-image: ${{ steps.env.outputs.cuda-linux-image }}
+      vulkan-version: ${{ steps.env.outputs.vulkan-version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: env
+        run: |
+          get() { ./scripts/native-inputs.sh get "$1"; }
+          {
+            echo "llama-cpp-ref=$(get LLAMA_CPP_REF)"
+            echo "cuda-architectures=$(get CUDA_ARCHITECTURES)"
+            echo "cuda-linux-image=$(get CUDA_LINUX_IMAGE)"
+            echo "vulkan-version=$(get VULKAN_VERSION)"
+          } | tee -a "$GITHUB_OUTPUT"
+          for ov in linux-amd64 windows-amd64 linux-arm64 darwin-arm64; do
+            echo "$ov inputs-hash $(./scripts/native-inputs.sh hash "$ov")"
+          done
+
+  # Overlays whose inputs are unchanged since the last published version
+  # (or reuse_run) come from there; the rest are built below.
+  reuse:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    outputs:
+      hit_linux_amd64: ${{ steps.find.outputs.hit_linux_amd64 }}
+      hit_windows_amd64: ${{ steps.find.outputs.hit_windows_amd64 }}
+      hit_linux_arm64: ${{ steps.find.outputs.hit_linux_arm64 }}
+      hit_darwin_arm64: ${{ steps.find.outputs.hit_darwin_arm64 }}
+      cpu_build: ${{ steps.find.outputs.cpu_build }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.2.3
+      - name: Log in to the registry
+        env:
+          REGISTRY: ${{ inputs.registry || 'ghcr.io' }}
+        run: echo "$GITHUB_TOKEN" | oras login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+      - id: find
+        name: Find reusable natives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          OCI_REPO: ${{ inputs.registry || 'ghcr.io' }}/${{ github.repository_owner }}/cl-systems/llama-cpp
+          SOURCE_RUN: ${{ inputs.reuse_run }}
+          TRUST_RUN: ${{ inputs.trust_reuse_run && 'true' || 'false' }}
+          FORCE: ${{ inputs.rebuild_natives && 'true' || 'false' }}
+          OUT_DIR: reuse-out
+        run: |
+          OCI_REPO="$(echo "$OCI_REPO" | tr '[:upper:]' '[:lower:]')"
+          export OCI_REPO
+          ./scripts/reuse-natives.sh
+      - if: steps.find.outputs.hit_linux_amd64 == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-linux-amd64
+          path: reuse-out/native-linux-amd64/
+      - if: steps.find.outputs.hit_windows_amd64 == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-windows-amd64
+          path: reuse-out/native-windows-amd64/
+      - if: steps.find.outputs.hit_linux_arm64 == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-linux-arm64
+          path: reuse-out/native-linux-arm64/
+      - if: steps.find.outputs.hit_darwin_arm64 == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-darwin-arm64
+          path: reuse-out/native-darwin-arm64/
+
   build-gpu-linux-amd64:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_gpu_linux_run == '' }}
+    needs: [plan, reuse]
+    # Built unless reused; a failed reuse job reuses nothing.
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.reuse.result != 'success' || needs.reuse.outputs.hit_linux_amd64 != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     container:
-      image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+      image: ${{ needs.plan.outputs.cuda-linux-image }}
     permissions:
       contents: read
       packages: read
@@ -59,7 +157,8 @@ jobs:
       - name: Build libllamastack (CUDA+Vulkan)
         env:
           LLAMA_CPP_FLAVOR: gpu
-          LLAMA_CPP_CUDA_ARCHITECTURES: "80;86;89;90a"
+          LLAMA_CPP_REF: ${{ needs.plan.outputs.llama-cpp-ref }}
+          LLAMA_CPP_CUDA_ARCHITECTURES: ${{ needs.plan.outputs.cuda-architectures }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           chmod +x scripts/build-llama.sh scripts/stage-cuda-runtime.sh
@@ -78,45 +177,8 @@ jobs:
             exit 1
           fi
           ls -la native-bundle
-      - uses: actions/upload-artifact@v6
-        with:
-          name: native-linux-amd64
-          path: native-bundle/
-
-  reuse-gpu-linux-amd64:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_gpu_linux_run != '' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/download-artifact@v6
-        with:
-          name: native-linux-amd64
-          run-id: ${{ inputs.reuse_gpu_linux_run }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          repository: ${{ github.repository }}
-          path: native-bundle
-      - name: Verify GPU overlay
-        run: |
-          # Artifacts built before stage-cuda-runtime.sh staged SONAMEs only also
-          # carry full-version copies (libcublasLt.so.12.8.4.1); keep the SONAME.
-          for f in native-bundle/libcudart.so.*.* native-bundle/libcublas.so.*.* native-bundle/libcublasLt.so.*.*; do
-            [ -e "$f" ] || continue
-            base="${f%%.so.*}.so"; rest="${f#"$base".}"
-            if [ -e "$base.${rest%%.*}" ]; then rm -f "$f"; fi
-          done
-          test -e native-bundle/libllamastack.so
-          test -e native-bundle/libggml-cuda.so
-          test -e native-bundle/libggml-vulkan.so
-          # Backend modules (llama-cpp#28): runs before that linked ggml-cuda.
-          ls native-bundle/libggml-cpu-*.so
-          test -e native-bundle/libcudart.so.12
-          if ls native-bundle/libcuda.so* >/dev/null 2>&1; then
-            echo "refusing to publish libcuda (driver)" >&2
-            exit 1
-          fi
-          ls -la native-bundle
+      - name: Stamp native inputs
+        run: bash scripts/native-inputs.sh stamp linux-amd64 native-bundle
       - uses: actions/upload-artifact@v6
         with:
           name: native-linux-amd64
@@ -136,17 +198,13 @@ jobs:
           mode: ${{ vars.SELF_HOSTED_MACOS }}
 
   build-cpu:
-    needs: route
+    needs: [plan, reuse, route]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.route.result == 'success' && (needs.reuse.result != 'success' || needs.reuse.outputs.cpu_build != '[]') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-          - os: darwin
-            arch: arm64
-            runner: macos-latest
+        # Overlays the reuse job did not find; all of them when it failed.
+        include: ${{ fromJSON(needs.reuse.result == 'success' && needs.reuse.outputs.cpu_build || '[{"os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm"},{"os":"darwin","arch":"arm64","runner":"macos-latest"}]') }}
     runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
     timeout-minutes: 180
     permissions:
@@ -166,6 +224,7 @@ jobs:
       - name: Build libllamastack (CPU / Metal)
         env:
           LLAMA_CPP_FLAVOR: cpu
+          LLAMA_CPP_REF: ${{ needs.plan.outputs.llama-cpp-ref }}
         run: |
           chmod +x scripts/build-llama.sh
           ./scripts/build-llama.sh
@@ -186,18 +245,23 @@ jobs:
             test -e native-bundle/libllama.so
           fi
           ls -la native-bundle
+      - name: Stamp native inputs
+        run: bash scripts/native-inputs.sh stamp "${{ matrix.os }}-${{ matrix.arch }}" native-bundle
       - uses: actions/upload-artifact@v6
         with:
           name: native-${{ matrix.os }}-${{ matrix.arch }}
           path: native-bundle/
 
   build-gpu-windows:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_gpu_windows_run == '' }}
+    needs: [plan, reuse]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.reuse.result != 'success' || needs.reuse.outputs.hit_windows_amd64 != 'true') }}
     runs-on: windows-2022
     timeout-minutes: 360
     permissions:
       contents: read
       packages: read
+    env:
+      VULKAN_VERSION: ${{ needs.plan.outputs.vulkan-version }}
     steps:
       - uses: actions/checkout@v5
       - name: Install Vulkan SDK
@@ -217,7 +281,8 @@ jobs:
         shell: pwsh
         env:
           LLAMA_CPP_FLAVOR: gpu
-          LLAMA_CPP_CUDA_ARCHITECTURES: "80;86;89;90a"
+          LLAMA_CPP_REF: ${{ needs.plan.outputs.llama-cpp-ref }}
+          LLAMA_CPP_CUDA_ARCHITECTURES: ${{ needs.plan.outputs.cuda-architectures }}
         run: |
           ./scripts/build-llama.ps1
           New-Item -ItemType Directory -Force -Path native-bundle | Out-Null
@@ -232,38 +297,9 @@ jobs:
           if (-not (Get-ChildItem native-bundle -Filter "ggml-cpu-*.dll")) { throw "no ggml-cpu-*.dll module" }
           if (Test-Path "native-bundle\nvcuda.dll") { throw "refusing to publish nvcuda.dll" }
           Get-ChildItem native-bundle | Format-Table Name, Length
-      - uses: actions/upload-artifact@v6
-        with:
-          name: native-windows-amd64
-          path: native-bundle/
-
-  reuse-gpu-windows:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_gpu_windows_run != '' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/download-artifact@v6
-        with:
-          name: native-windows-amd64
-          run-id: ${{ inputs.reuse_gpu_windows_run }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          repository: ${{ github.repository }}
-          path: native-bundle
-      - name: Verify GPU overlay
-        run: |
-          test -e native-bundle/llamastack.dll
-          test -e native-bundle/ggml-cuda.dll
-          test -e native-bundle/ggml-vulkan.dll
-          test -e native-bundle/cudart64_12.dll
-          # Backend modules (llama-cpp#28): runs before that linked ggml-cuda.
-          ls native-bundle/ggml-cpu-*.dll
-          if [ -e native-bundle/nvcuda.dll ]; then
-            echo "refusing to publish nvcuda.dll" >&2
-            exit 1
-          fi
-          ls -la native-bundle
+      - name: Stamp native inputs
+        shell: bash
+        run: bash scripts/native-inputs.sh stamp windows-amd64 native-bundle
       - uses: actions/upload-artifact@v6
         with:
           name: native-windows-amd64
@@ -292,17 +328,17 @@ jobs:
 
   native-check:
     needs:
+      - reuse
       - build-gpu-linux-amd64
-      - reuse-gpu-linux-amd64
       - build-cpu
       - build-gpu-windows
-      - reuse-gpu-windows
+    # Each overlay built here or reused (its build job skipped on a hit).
     if: |
       always() &&
       !cancelled() &&
-      needs.build-cpu.result == 'success' &&
-      (needs.build-gpu-linux-amd64.result == 'success' || needs.reuse-gpu-linux-amd64.result == 'success') &&
-      (needs.build-gpu-windows.result == 'success' || needs.reuse-gpu-windows.result == 'success')
+      (needs.build-gpu-linux-amd64.result == 'success' || (needs.reuse.result == 'success' && needs.reuse.outputs.hit_linux_amd64 == 'true')) &&
+      (needs.build-gpu-windows.result == 'success' || (needs.reuse.result == 'success' && needs.reuse.outputs.hit_windows_amd64 == 'true')) &&
+      (needs.build-cpu.result == 'success' || (needs.build-cpu.result == 'skipped' && needs.reuse.result == 'success' && needs.reuse.outputs.cpu_build == '[]'))
     permissions:
       contents: read
       packages: read
@@ -311,22 +347,21 @@ jobs:
 
   publish:
     needs:
+      - reuse
       - build-gpu-linux-amd64
-      - reuse-gpu-linux-amd64
       - build-cpu
       - build-gpu-windows
-      - reuse-gpu-windows
       - native-check
       - resolve-version
     if: |
       always() &&
       !cancelled() &&
       (github.event_name != 'workflow_dispatch' || inputs.publish) &&
-      needs.build-cpu.result == 'success' &&
       needs.native-check.result == 'success' &&
       needs.resolve-version.result == 'success' &&
-      (needs.build-gpu-linux-amd64.result == 'success' || needs.reuse-gpu-linux-amd64.result == 'success') &&
-      (needs.build-gpu-windows.result == 'success' || needs.reuse-gpu-windows.result == 'success')
+      (needs.build-gpu-linux-amd64.result == 'success' || (needs.reuse.result == 'success' && needs.reuse.outputs.hit_linux_amd64 == 'true')) &&
+      (needs.build-gpu-windows.result == 'success' || (needs.reuse.result == 'success' && needs.reuse.outputs.hit_windows_amd64 == 'true')) &&
+      (needs.build-cpu.result == 'success' || (needs.build-cpu.result == 'skipped' && needs.reuse.result == 'success' && needs.reuse.outputs.cpu_build == '[]'))
     permissions:
       contents: read
       packages: write

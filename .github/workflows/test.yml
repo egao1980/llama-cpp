@@ -2,6 +2,8 @@
 # without them does not load. Build the CPU flavor (same scripts and flags as
 # the published overlays, minus CUDA/Vulkan) per platform, cached on the
 # llama.cpp commit + build inputs, then load and test it in native-check.yml.
+# The llama.cpp commit is the one publish-oci.yml builds: LLAMA_CPP_REF in
+# scripts/native-inputs.env (llama-cpp#33).
 name: test
 
 on:
@@ -11,10 +13,25 @@ on:
     branches: [main]
   workflow_dispatch:
 
-env:
-  LLAMA_CPP_UPSTREAM: https://github.com/ggml-org/llama.cpp
-
 jobs:
+  # Which input changes rebuild which published overlay (llama-cpp#33).
+  # Windows: a CRLF checkout must hash as the committed blobs.
+  native-inputs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: shellcheck scripts/native-inputs.sh scripts/reuse-natives.sh tests/native-inputs-test.sh
+      - run: git config --get core.autocrlf || true
+      - run: ./tests/native-inputs-test.sh
+
   # macOS: the self-hosted Mac first, hosted macOS when it is away, for a
   # fork's pull request, or with SELF_HOSTED_MACOS=false (llama-cpp#35,
   # cl-repository#253). Both build the same arm64 natives (scripts/build-llama.sh
@@ -61,12 +78,9 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Resolve llama.cpp master
+      - name: Pinned llama.cpp commit
         id: ref
-        run: |
-          sha="$(git ls-remote "$LLAMA_CPP_UPSTREAM" refs/heads/master | cut -f1)"
-          [ -n "$sha" ] || { echo "could not resolve llama.cpp master" >&2; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(bash scripts/native-inputs.sh get LLAMA_CPP_REF)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v5
         id: cache

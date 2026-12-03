@@ -27,6 +27,8 @@ scripts/build-llama.ps1         # Windows; default flavor=gpu
 
 OCI: tag `v*` or `gh workflow run publish-oci.yml`. Packager takes the artifact dir; `.asd` `:cl-repo` overlays are the inventory.
 
+Publish rebuilds an overlay only when its native inputs change: the llama.cpp commit and toolchain in `scripts/native-inputs.env`, the shim and ABI header, the build scripts. Each overlay carries `native-inputs.txt` (input hash + file digests); `scripts/native-inputs.sh hash <overlay>` prints the current hash. A Lisp-only release reuses the last published natives. `-f rebuild_natives=true` builds everything. To move to a newer llama.cpp, bump `LLAMA_CPP_REF` there.
+
 SBCL masks float traps around FFI — ggml/Metal/CUDA inexact/denormals otherwise become `FLOATING-POINT-OVERFLOW`.
 
 ```lisp
