@@ -68,6 +68,13 @@ if [[ "$os" == "linux" && "$arch" == "amd64" && "$FLAVOR" != "gpu" ]]; then
 else
   suffix=""
 fi
+# darwin: one floor whatever Mac builds it. Hosted macos-latest (macOS 26)
+# built minos 26.0; a newer self-hosted Mac would default to its own version
+# (llama-cpp#35). The shim's c++ reads the same variable.
+if [[ "$os" == "darwin" ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
+fi
+
 OUT="${DEST_DIR:-$ROOT/lib/${os}-${arch}${suffix}}"
 SRC="$ROOT/build/llama.cpp"
 BUILD="$ROOT/build/${os}-${arch}-${FLAVOR}"
@@ -126,6 +133,8 @@ if [[ "${LLAMA_CPP_SKIP_CMAKE:-}" != "1" ]]; then
   fi
   if [[ "$os" == "darwin" ]]; then
     cmake_args+=(
+      -DCMAKE_OSX_ARCHITECTURES=arm64
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
       -DGGML_METAL=ON
       -DGGML_BLAS=ON
       -DCMAKE_MACOSX_RPATH=ON
@@ -169,7 +178,7 @@ done < <(find "$BUILD" \( -type f -o -type l \) \( \
 SHIM_OUT="$OUT/libllamastack"
 if [[ "$os" == "darwin" ]]; then
   SHIM_OUT="${SHIM_OUT}.dylib"
-  c++ -std=c++17 -O2 -dynamiclib -fPIC -DLLAMA_STACK_BUILD \
+  c++ -std=c++17 -O2 -arch arm64 -dynamiclib -fPIC -DLLAMA_STACK_BUILD \
     -I"$ROOT/include" -I"$SRC/include" -I"$SRC/ggml/include" \
     "$ROOT/native/llama-stack.cpp" \
     -L"$OUT" -lllama -lggml \
@@ -274,6 +283,20 @@ if [[ "$os" == "darwin" ]]; then
   darwin_collapse_dylibs "$OUT"
 fi
 chmod a+rX "$OUT"/* 2>/dev/null || true
+
+if [[ "$os" == "darwin" ]]; then
+  # Hosted and self-hosted Macs must build the same overlay: arm64 only,
+  # minos = MACOSX_DEPLOYMENT_TARGET.
+  for f in "$OUT"/*.dylib; do
+    minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+    archs="$(lipo -archs "$f")"
+    echo "$(basename "$f"): $archs, minos $minos"
+    if [[ "$archs" != arm64 || "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]]; then
+      echo "$f: expected arm64, minos $MACOSX_DEPLOYMENT_TARGET" >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ "$os" == "linux" ]] && command -v patchelf >/dev/null; then
   for f in "$OUT"/lib*.so "$OUT"/lib*.so.*; do

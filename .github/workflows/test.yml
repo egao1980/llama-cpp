@@ -15,7 +15,22 @@ env:
   LLAMA_CPP_UPSTREAM: https://github.com/ggml-org/llama.cpp
 
 jobs:
+  # macOS: the self-hosted Mac first, hosted macOS when it is away, for a
+  # fork's pull request, or with SELF_HOSTED_MACOS=false (llama-cpp#35,
+  # cl-repository#253). Both build the same arm64 natives (scripts/build-llama.sh
+  # pins MACOSX_DEPLOYMENT_TARGET).
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   natives:
+    needs: route
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +45,7 @@ jobs:
           - runner: macos-latest
             artifact: native-darwin-arm64
     name: natives (${{ matrix.artifact }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
     container: ${{ matrix.container && matrix.container || fromJSON('null') }}
     timeout-minutes: 120
     defaults:
