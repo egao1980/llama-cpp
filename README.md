@@ -44,6 +44,8 @@ Grammar-constrained `complete` ends when the grammar is complete (llama.cpp only
 
 `model-chat-template` returns the GGUF's raw Jinja chat template (`tokenizer.chat_template`; `:name "tool_use"` for a named one), or NIL when the model has none. It calls libllama's `llama_model_chat_template` directly (no shim ABI change); rendering the template is up to the caller (llama-cpp#16).
 
+`model-bos-token` and `model-eos-token` return the text of the vocabulary's BOS / EOS token (what a chat template reads as `bos_token` / `eos_token`), or NIL when it has none; `model-adds-bos-p` / `model-adds-eos-p` say whether tokenizing a prompt adds them, so a caller that renders a template can drop the BOS it wrote, as llama.cpp does. Also plain libllama calls (`llama_vocab_bos`, `llama_token_to_piece`, `llama_vocab_get_add_bos`, ...), no shim change.
+
 Free engines with `free-engine` (grammars with `free-grammar`). A finalizer frees an engine that becomes garbage, and `free-live-handles` frees whatever is still live, grammars first; it runs from `sb-ext:*exit-hooks*` (CCL: `ccl::*lisp-cleanup-functions*`) and before an image dump, so exiting with an engine in a global ends with the exit code, not a Metal `GGML_ASSERT` in C `atexit`.
 
 Tests with a model: `LLAMA_CPP_TEST_MODEL=/path/stories260K.gguf LLAMA_CPP_NATIVE=$PWD/lib/<os>-<arch> cl-repo test` (the grammar and exit tests run in a child SBCL; without the variable they skip). `LLAMA_CPP_TEST_CHAT_MODEL` adds the tests on a vocabulary whose token 0 is end-of-generation, e.g. SmolLM2-135M-Instruct-Q4_0.gguf (see `tests/grammar-eog-test.lisp`).

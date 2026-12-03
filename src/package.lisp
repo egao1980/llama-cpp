@@ -34,6 +34,10 @@
            #:embed
            #:free-live-handles
            #:backend-names
-           #:model-chat-template))
+           #:model-chat-template
+           #:model-bos-token
+           #:model-eos-token
+           #:model-adds-bos-p
+           #:model-adds-eos-p))
 
 (in-package #:llama-cpp)
