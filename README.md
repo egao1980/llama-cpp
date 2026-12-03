@@ -2,7 +2,7 @@
 
 CFFI + native overlays for [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp). Not the LLM protocol.
 
-Lisp binds **`include/llama-stack.h`** (`libllamastack`), a small stable ABI. `llama.h` structs are not imported — they churn. Overlay also stages `libllama` + `libggml*`.
+Lisp binds **`include/llama-stack.h`** (`libllamastack`), a small stable ABI. `llama.h` structs are not imported — they churn. Loading checks the shim's ABI (`llama_stack_abi_version`): an older shim than `+llama-stack-abi-version+` signals `llama-not-loaded`, a newer one warns. Overlay also stages `libllama` + `libggml*`.
 
 | Overlay | Backends |
 |---|---|
@@ -44,7 +44,7 @@ SBCL masks float traps around FFI — ggml/Metal/CUDA inexact/denormals otherwis
 
 Grammar-constrained `complete` ends when the grammar is complete (llama.cpp only allows end-of-generation then), so the text is a sentence of the grammar unless `:max-tokens` cuts it short. The shim applies the grammar itself and drops the tokens it rules out before greedy / temp+dist picks, so the pick is always a token the grammar accepts. When the grammar rules out every token (a dead end) `complete` signals `llama-error` `:runtime` (`grammar dead end: ...`) instead of picking one anyway: llama.cpp would then throw, or `GGML_ABORT` the process when that token is end-of-generation. A grammar cannot name an end-of-generation token (`<|im_end|>`, `</s>`, `<[2]>`): llama.cpp masks those until the grammar is complete, so such a grammar always ends in that dead end; end the grammar where the text ends. `libllamastack` is C++ behind the C ABI: a C++ exception from llama.cpp becomes status `:runtime` and a `llama-error` that carries it (`C++ exception: …`), never an abort of the Lisp image; `llama_stack_guard_selftest` throws one on purpose so tests check the guard of the library they load.
 
-`model-chat-template` returns the GGUF's raw Jinja chat template (`tokenizer.chat_template`; `:name "tool_use"` for a named one), or NIL when the model has none. It calls libllama's `llama_model_chat_template` directly (no shim ABI change); rendering the template is up to the caller (llama-cpp#16).
+`model-chat-template` returns the GGUF's raw Jinja chat template (`tokenizer.chat_template`; `:name "tool_use"` for a named one), or NIL when the model has none. It calls libllama's `llama_model_chat_template` on the model from the shim's `llama_stack_model` (ABI 5, llama-cpp#31); rendering the template is up to the caller (llama-cpp#16).
 
 `model-bos-token` and `model-eos-token` return the text of the vocabulary's BOS / EOS token (what a chat template reads as `bos_token` / `eos_token`), or NIL when it has none; `model-adds-bos-p` / `model-adds-eos-p` say whether tokenizing a prompt adds them, so a caller that renders a template can drop the BOS it wrote, as llama.cpp does. Also plain libllama calls (`llama_vocab_bos`, `llama_token_to_piece`, `llama_vocab_get_add_bos`, ...), no shim change.
 

@@ -23,7 +23,7 @@ extern "C" {
 #endif
 #endif
 
-#define LLAMA_STACK_ABI_VERSION 4
+#define LLAMA_STACK_ABI_VERSION 5
 
 typedef enum llama_stack_status {
     LLAMA_STACK_OK = 0,
@@ -33,6 +33,7 @@ typedef enum llama_stack_status {
 } llama_stack_status;
 
 typedef struct llama_stack_engine llama_stack_engine;
+struct llama_model; /* llama.h; opaque here */
 typedef struct llama_stack_grammar llama_stack_grammar;
 
 typedef struct llama_stack_load_params {
@@ -56,6 +57,11 @@ LLAMA_STACK_API llama_stack_status llama_stack_load(const char *model_path,
                                                     const llama_stack_load_params *params,
                                                     llama_stack_engine **out);
 LLAMA_STACK_API void llama_stack_free(llama_stack_engine *engine);
+
+/* ABI 5 (llama-cpp#31): ENGINE's llama_model, for libllama's model / vocab
+ * queries (llama_model_chat_template, llama_model_get_vocab, ...). Owned by
+ * ENGINE: valid until llama_stack_free. NULL for a NULL engine. */
+LLAMA_STACK_API const struct llama_model *llama_stack_model(const llama_stack_engine *engine);
 
 LLAMA_STACK_API llama_stack_status llama_stack_embed(llama_stack_engine *engine,
                                                      const char **texts,

@@ -1,7 +1,8 @@
 (in-package #:llama-cpp/tests)
 
 ;;; llama-cpp#16: MODEL-CHAT-TEMPLATE reads the GGUF's raw Jinja template
-;;; through libllama's llama_model_chat_template (no shim ABI change).
+;;; through libllama's llama_model_chat_template, on the model from the
+;;; shim's llama_stack_model (ABI 5, llama-cpp#31).
 
 (deftest model-chat-template-symbol-exported
   (ok (llama-cpp:llama-available-p))
