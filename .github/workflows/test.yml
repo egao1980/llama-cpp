@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - if: runner.os == 'Linux'
-        run: shellcheck scripts/native-inputs.sh scripts/reuse-natives.sh tests/native-inputs-test.sh
+        run: shellcheck scripts/native-inputs.sh scripts/reuse-natives.sh scripts/llama-cpp-ref.sh tests/native-inputs-test.sh
       - run: git config --get core.autocrlf || true
       - run: ./tests/native-inputs-test.sh
 

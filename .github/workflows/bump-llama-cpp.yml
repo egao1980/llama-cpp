@@ -1,0 +1,150 @@
+# Move the pinned llama.cpp commit forward (llama-cpp#38).
+#
+# Weekly: resolve the latest upstream llama.cpp release (GitHub "latest",
+# vX.Y.Z; dispatch with -f ref=<tag|sha> for another one, e.g. a b#### build).
+# When it is newer than LLAMA_CPP_REF in scripts/native-inputs.env, push the
+# bump to the fixed branch bot/llama-cpp-ref (reset onto main) and open a PR,
+# or update the open one. The bot never merges.
+#
+# A PR or push made with GITHUB_TOKEN starts no workflows, so this job
+# dispatches test.yml on the branch itself (workflow_dispatch is the
+# documented exception). Its checks land on the branch head and show on the
+# PR: CPU natives for all three platforms at the new commit, then the test
+# suite (shim ABI, stories260K inference, SmolLM2 chat template). An upstream
+# API change that breaks the shim leaves the PR red for a person to fix on
+# the branch. Once the branch has commits from anyone but this bot, the bot
+# stops rewriting it and comments on the PR when upstream moves on.
+#
+# Merging the PR makes the next publish (version bump + publish-oci.yml)
+# rebuild every overlay: the native input hash covers LLAMA_CPP_REF.
+#
+# Opening the PR needs the repository setting "Allow GitHub Actions to create
+# and approve pull requests". Without it the branch and its test run still
+# happen and the job fails with a link to open the PR by hand.
+name: bump llama.cpp
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"   # Monday 05:41 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "llama.cpp tag or sha (empty = latest release)"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: bump-llama-cpp
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push bot/llama-cpp-ref
+      pull-requests: write   # open / edit / comment on the bump PR
+      actions: write         # dispatch test.yml on the branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: bot/llama-cpp-ref
+      BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve upstream
+        id: up
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          out="$(./scripts/llama-cpp-ref.sh resolve "$REF")"
+          read -r tag sha <<<"$out"
+          pin="$(./scripts/native-inputs.sh get LLAMA_CPP_REF)"
+          echo "upstream $tag $sha, pinned $pin"
+          { echo "tag=$tag"; echo "sha=$sha"; echo "pin=$pin"; } >> "$GITHUB_OUTPUT"
+          if ./scripts/llama-cpp-ref.sh ahead "$sha"; then
+            echo "bump=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+            echo "Pin $pin is current (upstream $tag $sha)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Update branch
+        id: branch
+        if: steps.up.outputs.bump == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+          SHA: ${{ steps.up.outputs.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "$BOT_EMAIL"
+          pr="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          if git fetch -q origin "$BRANCH"; then
+            proposed="$(git show "origin/$BRANCH:scripts/native-inputs.env" | sed -n 's/^LLAMA_CPP_REF=//p')"
+            if [[ "$proposed" == "$SHA" ]]; then
+              echo "$BRANCH already proposes $SHA"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            others="$(git log --format=%ae "origin/main..origin/$BRANCH" | grep -vxF "$BOT_EMAIL" || true)"
+            if [[ -n "$others" ]]; then
+              msg="Upstream moved on to $TAG ($SHA). $BRANCH has commits from people, so the bot leaves it alone: bump scripts/native-inputs.env on it with \`scripts/llama-cpp-ref.sh set $TAG $SHA\` when ready."
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              [[ -z "$pr" ]] || gh pr comment "$pr" --body "$msg"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          git checkout -B "$BRANCH" origin/main
+          ./scripts/llama-cpp-ref.sh set "$TAG" "$SHA"
+          git commit -qam "Bump llama.cpp to $TAG (${SHA:0:10})"
+          git push -f origin "$BRANCH"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Test the branch
+        if: steps.branch.outputs.pushed == 'true'
+        run: |
+          gh workflow run test.yml --ref "$BRANCH"
+          echo "Dispatched test.yml on $BRANCH." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update the PR
+        if: steps.up.outputs.bump == 'true'
+        env:
+          PR: ${{ steps.branch.outputs.pr }}
+          TAG: ${{ steps.up.outputs.tag }}
+          SHA: ${{ steps.up.outputs.sha }}
+          PIN: ${{ steps.up.outputs.pin }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          up="https://github.com/ggml-org/llama.cpp"
+          title="Bump llama.cpp to $TAG (${SHA:0:10})"
+          notes=""
+          [[ "$TAG" == none ]] || notes="Release notes: $up/releases/tag/$TAG"
+          body="$(cat <<EOF
+          Moves \`LLAMA_CPP_REF\` in \`scripts/native-inputs.env\` from \`${PIN:0:10}\` to \`$SHA\` ($TAG).
+
+          Upstream changes: $up/compare/$PIN...$SHA
+          $notes
+
+          The checks come from test.yml, dispatched on this branch by [bump-llama-cpp.yml]($RUN_URL) (a PR opened with GITHUB_TOKEN starts no workflows): CPU natives on Linux, Windows and macOS at the new commit, then the tests. Red means upstream changed something the shim (\`native/llama-stack.cpp\`) or the bindings use: fix it on this branch, and the bot stops rewriting it.
+
+          After merge, the next publish rebuilds all four overlays (version bump, \`gh workflow run publish-oci.yml\`).
+
+          Opened by the weekly bump workflow (llama-cpp#38); it does not merge.
+          EOF
+          )"
+          if [[ -n "$PR" ]]; then
+            gh pr edit "$PR" --title "$title" --body "$body"
+          elif ! gh pr create --base main --head "$BRANCH" --title "$title" --body "$body"; then
+            {
+              echo "Could not open the PR: enable Settings > Actions > General > \"Allow GitHub Actions to create and approve pull requests\","
+              echo "or open it by hand: https://github.com/$GH_REPO/compare/main...$BRANCH?expand=1"
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi

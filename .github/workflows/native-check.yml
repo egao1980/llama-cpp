@@ -95,6 +95,25 @@ jobs:
             https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
           echo "LLAMA_CPP_TEST_MODEL=$RUNNER_TEMP/stories260K.gguf" >> "$GITHUB_ENV"
 
+      # A chat vocabulary for the chat-template, BOS/EOS and grammar
+      # end-of-generation tests (LLAMA_CPP_TEST_CHAT_MODEL; 92 MB, cached).
+      # Pinned to a repo revision so the cache key stays honest.
+      - uses: actions/cache@v5
+        id: chat-model
+        with:
+          path: chat-model
+          key: gguf-SmolLM2-135M-Instruct-Q4_0-09816acd
+      - name: Fetch SmolLM2-135M-Instruct
+        run: |
+          if [ "${{ steps.chat-model.outputs.cache-hit }}" != true ]; then
+            mkdir -p chat-model
+            curl -fsSL --retry 3 -o chat-model/SmolLM2-135M-Instruct-Q4_0.gguf \
+              https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_0.gguf
+          fi
+          dir="$PWD"   # Windows: a path SBCL reads, not /d/a/...
+          if command -v cygpath >/dev/null 2>&1; then dir="$(cygpath -m "$PWD")"; fi
+          echo "LLAMA_CPP_TEST_CHAT_MODEL=$dir/chat-model/SmolLM2-135M-Instruct-Q4_0.gguf" >> "$GITHUB_ENV"
+
       - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
 
       - uses: egao1980/cl-repository/.github/actions/ci@main
@@ -104,7 +123,8 @@ jobs:
           sbcl-dynamic-space-mb: 4096
 
       # Loads llama-cpp (required natives + LOAD-BACKENDS), then runs
-      # tests/: CPU backend registered, CPU inference on stories260K.
+      # tests/: CPU backend registered, CPU inference on stories260K, the
+      # SmolLM2 chat template and vocabulary tests.
       - uses: egao1980/cl-repository/.github/actions/ci@main
         with:
           phase: test
