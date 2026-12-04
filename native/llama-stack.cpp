@@ -102,14 +102,43 @@ void ensure_backend() {
     }
 }
 
+// The physical batch of a causal decoder. llama.cpp's own default (llama-server -ub).
+constexpr int32_t CAUSAL_UBATCH = 512;
+
+// Whether the model's attention is non-causal: an encoder (T5), or a GGUF
+// that says <arch>.attention.causal = false (BERT-family embedders). Such a
+// graph must see the whole input in one ubatch.
+bool needs_full_ubatch(const llama_model *model) {
+    if (llama_model_has_encoder(model)) {
+        return true;
+    }
+    char arch[128];
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) {
+        return false;
+    }
+    char key[192];
+    std::snprintf(key, sizeof(key), "%s.attention.causal", arch);
+    char val[16];
+    if (llama_model_meta_val_str(model, key, val, sizeof(val)) < 0) {
+        return false;
+    }
+    return std::strcmp(val, "false") == 0 || std::strcmp(val, "0") == 0;
+}
+
 llama_context *make_ctx(llama_model *model, int32_t n_ctx, int32_t n_threads,
                         bool embeddings) {
     llama_context_params cparams = llama_context_default_params();
     if (n_ctx > 0) {
         cparams.n_ctx = (uint32_t)n_ctx;
+        // One llama_decode takes the whole prompt; llama.cpp splits it into
+        // ubatches. Non-causal graphs require n_ubatch == n_batch. A causal
+        // model keeps a small ubatch: the compute buffer grows with it (a
+        // 4B model at n_ubatch 32768 asks Metal for tens of GB and fails to
+        // load, at 8192 it takes 4.6 GB; llama-cpp#41).
         cparams.n_batch = (uint32_t)n_ctx;
-        // Encoder / non-causal graphs require n_ubatch == n_batch.
-        cparams.n_ubatch = (uint32_t)n_ctx;
+        cparams.n_ubatch = needs_full_ubatch(model)
+                               ? (uint32_t)n_ctx
+                               : (uint32_t)(n_ctx < CAUSAL_UBATCH ? n_ctx : CAUSAL_UBATCH);
     }
     if (n_threads > 0) {
         cparams.n_threads = n_threads;
