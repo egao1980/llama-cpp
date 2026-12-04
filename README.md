@@ -29,6 +29,8 @@ OCI: tag `v*` or `gh workflow run publish-oci.yml`. Packager takes the artifact 
 
 Publish rebuilds an overlay only when its native inputs change: the llama.cpp commit and toolchain in `scripts/native-inputs.env`, the shim and ABI header, the build scripts. Each overlay carries `native-inputs.txt` (input hash + file digests); `scripts/native-inputs.sh hash <overlay>` prints the current hash. A Lisp-only release reuses the last published natives. `-f rebuild_natives=true` builds everything. To move to a newer llama.cpp, bump `LLAMA_CPP_REF` there.
 
+The pin moves through a PR. `bump-llama-cpp.yml` runs every Monday: when the latest upstream release (vX.Y.Z) is newer than `LLAMA_CPP_REF`, it pushes the bump to the fixed branch `bot/llama-cpp-ref`, opens a PR (or updates the open one) and dispatches `test.yml` on the branch, since a PR opened with `GITHUB_TOKEN` starts no workflows. Those checks build the CPU natives for all three platforms at the new commit and run the tests, SmolLM2 chat template included. Green and pin-only: merge, bump the version, publish (every overlay rebuilds). Red: upstream changed something the shim uses; fix it on the branch, and the bot stops rewriting a branch that has commits from people. The bot never merges. By hand: `gh workflow run bump-llama-cpp.yml -R egao1980/llama-cpp [-f ref=<tag|sha>]`, or locally `scripts/llama-cpp-ref.sh resolve [REF]` then `scripts/llama-cpp-ref.sh set TAG SHA`. Opening the PR needs the repository setting "Allow GitHub Actions to create and approve pull requests"; without it the job pushes the branch, runs the tests, and fails with a link to open the PR by hand.
+
 SBCL masks float traps around FFI — ggml/Metal/CUDA inexact/denormals otherwise become `FLOATING-POINT-OVERFLOW`.
 
 ```lisp
