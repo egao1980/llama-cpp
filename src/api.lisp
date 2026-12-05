@@ -16,6 +16,25 @@
   (when *llama-loaded*
     (%last-error)))
 
+(defparameter +log-levels+
+  '((:debug . 1) (:info . 2) (:warn . 3) (:error . 4) (:none . 5))
+  "LOG-LEVEL keywords → LLAMA_STACK_LOG_* (include/llama-stack.h).")
+
+(defun log-level ()
+  "Lowest level of llama.cpp / ggml messages written to stderr: :DEBUG,
+:INFO, :WARN, :ERROR or :NONE. Default :NONE (silent), or LLAMA_STACK_LOG
+from the environment when libllamastack loads (llama-cpp#44)."
+  (ensure-llama)
+  (car (rassoc (%log-level 0) +log-levels+)))
+
+(defun (setf log-level) (level)
+  (let ((code (cdr (assoc level +log-levels+))))
+    (unless code
+      (error 'type-error :datum level :expected-type '(member :debug :info :warn :error :none)))
+    (ensure-llama)
+    (%log-level code)
+    level))
+
 (defun %check (status op)
   (unless (eq status :ok)
     (error 'llama-error

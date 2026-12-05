@@ -1,8 +1,9 @@
 (in-package #:llama-cpp)
 
-(defconstant +llama-stack-abi-version+ 5
+(defconstant +llama-stack-abi-version+ 6
   "The libllamastack ABI this binding needs (include/llama-stack.h). ABI 5
-adds llama_stack_model (llama-cpp#31). LOAD-LLAMA refuses an older shim.")
+adds llama_stack_model (llama-cpp#31), ABI 6 llama_stack_log_level
+\(llama-cpp#44). LOAD-LLAMA refuses an older shim.")
 
 (defcenum llama-stack-status
   (:ok 0)
@@ -133,6 +134,8 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent or too old."
 (defcfun ("llama_stack_abi_version" %abi-version) :int32)
 (defcfun ("llama_stack_version" %version) :string)
 (defcfun ("llama_stack_last_error" %last-error) :string)
+(defcfun ("llama_stack_log_level" %log-level) :int32
+  (level :int32))
 (defcfun ("llama_stack_load" %load) llama-stack-status
   (model-path :string)
   (params :pointer)

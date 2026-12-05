@@ -14,6 +14,7 @@
 
 #include "llama.h"
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -50,6 +52,95 @@ void set_error(const char *msg) {
 
 void set_errorf(const char *fmt, int code) {
     std::snprintf(g_last_error, ERR_MAX, fmt, code);
+}
+
+// llama.cpp and ggml log through one callback (llama_log_set also sets
+// ggml's). Without it every model load writes thousands of lines to stderr,
+// i.e. into the host's console (llama-cpp#44). Messages at g_log_level or
+// above go to stderr; LLAMA_STACK_LOG_NONE (the default) drops them all.
+// Error messages since the last clear are kept whatever the level, for
+// llama_stack_load.
+std::atomic<int32_t> g_log_level{LLAMA_STACK_LOG_NONE};
+std::atomic<int32_t> g_log_prev{GGML_LOG_LEVEL_NONE};  // level CONT continues
+std::mutex g_log_mutex;
+char g_log_error[ERR_MAX] = "";  // guarded by g_log_mutex
+
+void log_callback(ggml_log_level level, const char *text, void *) {
+    if (!text) {
+        return;
+    }
+    const bool cont = level == GGML_LOG_LEVEL_CONT;
+    const int32_t lv = cont ? g_log_prev.load() : static_cast<int32_t>(level);
+    if (!cont) {
+        g_log_prev.store(lv);
+    }
+    if (lv == GGML_LOG_LEVEL_ERROR) {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        const size_t used = std::strlen(g_log_error);  // every error since the last clear
+        std::snprintf(g_log_error + used, ERR_MAX - used, "%s", text);
+    }
+    if (lv >= g_log_level.load()) {
+        std::fputs(text, stderr);
+    }
+}
+
+int32_t log_level_from_env() {
+    const char *v = std::getenv("LLAMA_STACK_LOG");
+    if (!v) {
+        return LLAMA_STACK_LOG_NONE;
+    }
+    static const struct {
+        const char *name;
+        int32_t level;
+    } names[] = {{"debug", LLAMA_STACK_LOG_DEBUG}, {"info", LLAMA_STACK_LOG_INFO},
+                 {"warn", LLAMA_STACK_LOG_WARN},   {"error", LLAMA_STACK_LOG_ERROR},
+                 {"none", LLAMA_STACK_LOG_NONE}};
+    for (const auto &n : names) {
+        if (std::strcmp(v, n.name) == 0) {
+            return n.level;
+        }
+    }
+    return LLAMA_STACK_LOG_NONE;
+}
+
+// Installed when the library loads: before any backend or model logs.
+struct log_installer {
+    log_installer() noexcept {
+        g_log_level.store(log_level_from_env());
+        llama_log_set(log_callback, nullptr);
+    }
+} g_log_installer;
+
+void clear_log_error() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_error[0] = '\0';
+}
+
+// MSG, then ": " and the errors logged since clear_log_error, one per
+// "; " (llama.cpp says why there).
+void set_error_with_log(const char *msg) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    char joined[ERR_MAX];
+    size_t n = 0;
+    bool sep = false;
+    for (const char *p = g_log_error; *p && n + 3 < ERR_MAX; ++p) {
+        if (*p == '\n') {
+            sep = n > 0;
+        } else {
+            if (sep) {
+                joined[n++] = ';';
+                joined[n++] = ' ';
+                sep = false;
+            }
+            joined[n++] = *p;
+        }
+    }
+    joined[n] = '\0';
+    if (n > 0) {
+        std::snprintf(g_last_error, ERR_MAX, "%s: %s", msg, joined);
+    } else {
+        set_error(msg);
+    }
 }
 
 // Run BODY; an escaping C++ exception becomes LLAMA_STACK_RUNTIME.
@@ -272,6 +363,7 @@ llama_stack_status load_impl(const char *model_path, const llama_stack_load_para
         return LLAMA_STACK_INVALID;
     }
     *out = nullptr;
+    clear_log_error();
     ensure_backend();
     llama_stack_load_params defaults;
     std::memset(&defaults, 0, sizeof(defaults));
@@ -284,7 +376,7 @@ llama_stack_status load_impl(const char *model_path, const llama_stack_load_para
     mparams.n_gpu_layers = params->n_gpu_layers ? params->n_gpu_layers : -1;
     llama_model *model = llama_model_load_from_file(model_path, mparams);
     if (!model) {
-        set_error("llama_model_load_from_file failed");
+        set_error_with_log("llama_model_load_from_file failed");
         return LLAMA_STACK_MODEL_LOAD;
     }
     struct model_holder {
@@ -625,6 +717,13 @@ const char *llama_stack_version(void) {
 
 const char *llama_stack_last_error(void) {
     return g_last_error;
+}
+
+int32_t llama_stack_log_level(int32_t level) {
+    if (level < LLAMA_STACK_LOG_DEBUG || level > LLAMA_STACK_LOG_NONE) {
+        return g_log_level.load();
+    }
+    return g_log_level.exchange(level);
 }
 
 llama_stack_status llama_stack_load(const char *model_path, const llama_stack_load_params *params,

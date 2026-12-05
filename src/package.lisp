@@ -14,6 +14,7 @@
            #:llama-version
            #:llama-abi-version
            #:llama-last-error
+           #:log-level
 
            #:llama-engine
            #:llama-engine-p
