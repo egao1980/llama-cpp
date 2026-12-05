@@ -23,7 +23,7 @@ extern "C" {
 #endif
 #endif
 
-#define LLAMA_STACK_ABI_VERSION 5
+#define LLAMA_STACK_ABI_VERSION 6
 
 typedef enum llama_stack_status {
     LLAMA_STACK_OK = 0,
@@ -119,6 +119,20 @@ LLAMA_STACK_API void llama_stack_string_free(char *s);
  * LLAMA_STACK_RUNTIME and llama_stack_last_error(), as in every export; tests
  * use this to check the guard of the library they load (llama-cpp#17). */
 LLAMA_STACK_API llama_stack_status llama_stack_guard_selftest(int32_t kind);
+
+/* ABI 6 (llama-cpp#44): llama.cpp / ggml log output. Messages at LEVEL
+ * or above are written to stderr, the rest are dropped. The default is
+ * LLAMA_STACK_LOG_NONE (nothing), or LLAMA_STACK_LOG=debug|info|warn|error
+ * from the environment when the library loads. A LEVEL outside DEBUG..NONE
+ * only reads. Returns the previous level. Whatever the level, a failed
+ * llama_stack_load appends the errors llama.cpp logged during it to
+ * llama_stack_last_error(). */
+#define LLAMA_STACK_LOG_DEBUG 1
+#define LLAMA_STACK_LOG_INFO 2
+#define LLAMA_STACK_LOG_WARN 3
+#define LLAMA_STACK_LOG_ERROR 4
+#define LLAMA_STACK_LOG_NONE 5
+LLAMA_STACK_API int32_t llama_stack_log_level(int32_t level);
 
 #ifdef __cplusplus
 }

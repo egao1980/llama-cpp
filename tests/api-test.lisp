@@ -1,7 +1,7 @@
 (in-package #:llama-cpp/tests)
 
 (deftest abi-pin
-  (ok (= 5 llama-cpp:+llama-stack-abi-version+)))
+  (ok (= 6 llama-cpp:+llama-stack-abi-version+)))
 
 ;;; llama-cpp#31: the loaded shim passes the load-time ABI check and exports
 ;;; llama_stack_model, which MODEL-CHAT-TEMPLATE and the vocabulary calls use.
@@ -66,3 +66,28 @@
                                   :parsed (make-instance 'llama-cpp:llama-grammar
                                                          :pointer (cffi:null-pointer)))
                'llama-cpp:llama-error)))
+
+;;; llama-cpp#44: llama.cpp / ggml logs are silent unless asked for.
+(deftest log-level-default-and-setf
+  (if (llama-cpp:llama-available-p)
+      (let ((old (llama-cpp:log-level)))
+        (unwind-protect
+             (progn
+               (ok (eq (if (uiop:getenv "LLAMA_STACK_LOG") old :none) old)
+                   "default :none without LLAMA_STACK_LOG")
+               (ok (eq :warn (setf (llama-cpp:log-level) :warn)))
+               (ok (eq :warn (llama-cpp:log-level)))
+               (ok (signals (setf (llama-cpp:log-level) :loud) 'type-error)))
+          (setf (llama-cpp:log-level) old)))
+      (skip "libllamastack not present")))
+
+;;; Quiet logs lose nothing: a failed load carries llama.cpp's own reason.
+(deftest load-failure-carries-log-error
+  (if (llama-cpp:llama-available-p)
+      (let ((c (handler-case (llama-cpp:load-engine
+                              :model-path "/nonexistent/llama-cpp-44.gguf")
+                 (llama-cpp:llama-error (e) e))))
+        (ok (typep c 'llama-cpp:llama-error))
+        (ok (search "failed: " (llama-cpp:llama-error-message c))
+            (llama-cpp:llama-error-message c)))
+      (skip "libllamastack not present")))

@@ -1,5 +1,5 @@
 (defsystem "llama-cpp"
-  :version "0.2.6"
+  :version "0.2.7"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
   :author "egao1980"
   :license "MIT"
@@ -12,11 +12,12 @@
                ;; $LLAMA_CPP_NATIVE, lib/<os>-<arch>-$LLAMA_CPP_FLAVOR/, native/ (overlay),
                ;; lib/<os>-<arch>/ (checkout). Dependencies first, each by absolute path.
                ;; CUDA user-mode runtime (GPU overlays only). Never libcuda / nvcuda (driver).
-               (:native-library "cudart" :versions ("12") :names (:windows ("cudart64_12.dll"))
+               ;; Not on darwin: no CUDA there, the optional misses only warn (llama-cpp#44).
+               (:native-library "cudart" :if-feature (:not :darwin) :versions ("12") :names (:windows ("cudart64_12.dll"))
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               (:native-library "cublasLt" :versions ("12") :names (:windows ("cublasLt64_12.dll"))
+               (:native-library "cublasLt" :if-feature (:not :darwin) :versions ("12") :names (:windows ("cublasLt64_12.dll"))
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
-               (:native-library "cublas" :versions ("12") :names (:windows ("cublas64_12.dll"))
+               (:native-library "cublas" :if-feature (:not :darwin) :versions ("12") :names (:windows ("cublas64_12.dll"))
                 :env "LLAMA_CPP_NATIVE" :directories ("lib/{pair}-{env:LLAMA_CPP_FLAVOR}/") :optional t)
                ;; ggml core. Linux / Windows backends (ggml-cpu-<variant>, ggml-cuda,
                ;; ggml-vulkan) are GGML_BACKEND_DL modules, not components: LOAD-BACKENDS
