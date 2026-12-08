@@ -26,6 +26,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 struct llama_stack_engine {
@@ -57,13 +58,18 @@ void set_errorf(const char *fmt, int code) {
 // llama.cpp and ggml log through one callback (llama_log_set also sets
 // ggml's). Without it every model load writes thousands of lines to stderr,
 // i.e. into the host's console (llama-cpp#44). Messages at g_log_level or
-// above go to stderr; LLAMA_STACK_LOG_NONE (the default) drops them all.
+// above go to stderr, or to the llama_stack_log_set callback;
+// LLAMA_STACK_LOG_NONE (the default) drops them all.
 // Error messages since the last clear are kept whatever the level, for
 // llama_stack_load.
 std::atomic<int32_t> g_log_level{LLAMA_STACK_LOG_NONE};
 std::atomic<int32_t> g_log_prev{GGML_LOG_LEVEL_NONE};  // level CONT continues
 std::mutex g_log_mutex;
 char g_log_error[ERR_MAX] = "";  // guarded by g_log_mutex
+// Where messages at g_log_level or above go: stderr while null (llama-cpp#46).
+std::mutex g_log_sink_mutex;
+llama_stack_log_cb g_log_sink = nullptr;  // guarded by g_log_sink_mutex
+void *g_log_sink_user = nullptr;          // guarded by g_log_sink_mutex
 
 void log_callback(ggml_log_level level, const char *text, void *) {
     if (!text) {
@@ -80,7 +86,18 @@ void log_callback(ggml_log_level level, const char *text, void *) {
         std::snprintf(g_log_error + used, ERR_MAX - used, "%s", text);
     }
     if (lv >= g_log_level.load()) {
-        std::fputs(text, stderr);
+        llama_stack_log_cb cb;
+        void *user;
+        {
+            std::lock_guard<std::mutex> lock(g_log_sink_mutex);
+            cb = g_log_sink;
+            user = g_log_sink_user;
+        }
+        if (cb) {
+            cb(lv, text, user);
+        } else {
+            std::fputs(text, stderr);
+        }
     }
 }
 
@@ -172,13 +189,43 @@ struct sampler_deleter {
 };
 using sampler_ptr = std::unique_ptr<llama_sampler, sampler_deleter>;
 
-struct batch_holder {
-    llama_batch batch;
-    explicit batch_holder(int32_t n) : batch(llama_batch_init(n, 0, 1)) {}
-    ~batch_holder() { llama_batch_free(batch); }
-    batch_holder(const batch_holder &) = delete;
-    batch_holder &operator=(const batch_holder &) = delete;
+// llama.cpp's batch API (llama-cpp#23): llama_batch_ext + llama_process.
+// llama_batch_init / llama_decode / llama_encode are deprecated upstream.
+struct batch_deleter {
+    void operator()(llama_batch_ext *b) const { llama_batch_ext_free(b); }
 };
+using batch_ptr = std::unique_ptr<llama_batch_ext, batch_deleter>;
+
+batch_ptr make_batch(llama_context *ctx) {
+    batch_ptr b(llama_batch_ext_init(ctx));
+    if (!b) {
+        throw std::bad_alloc();
+    }
+    return b;
+}
+
+// Clear B, then add TOKENS[0, N) of sequence 0 at positions POS0, POS0 + 1,
+// ...; OUTPUT(i) says whether entry i has an output (logits / embedding).
+// False (and the error set) when llama.cpp refuses an entry.
+template <typename Output>
+bool fill_batch(llama_batch_ext *b, const llama_token *tokens, int32_t n, int32_t pos0,
+                Output output) {
+    llama_batch_ext_clear(b);
+    for (int32_t i = 0; i < n; i++) {
+        const int32_t idx = llama_batch_ext_add_token(b, 0, tokens[i]);
+        if (idx < 0) {
+            set_errorf("llama_batch_ext_add_token failed (%d)", idx);
+            return false;
+        }
+        const llama_pos pos = pos0 + i;
+        if (!llama_batch_ext_set_pos(b, idx, &pos) ||
+            !llama_batch_ext_set_output_logits(b, idx, output(i))) {
+            set_error("llama_batch_ext_set_pos / set_output_logits failed");
+            return false;
+        }
+    }
+    return true;
+}
 
 // A malloc'd C string handed to the caller (freed by llama_stack_string_free).
 struct c_string_deleter {
@@ -221,7 +268,7 @@ llama_context *make_ctx(llama_model *model, int32_t n_ctx, int32_t n_threads,
     llama_context_params cparams = llama_context_default_params();
     if (n_ctx > 0) {
         cparams.n_ctx = (uint32_t)n_ctx;
-        // One llama_decode takes the whole prompt; llama.cpp splits it into
+        // One llama_process takes the whole prompt; llama.cpp splits it into
         // ubatches. Non-causal graphs require n_ubatch == n_batch. A causal
         // model keeps a small ubatch: the compute buffer grows with it (a
         // 4B model at n_ubatch 32768 asks Metal for tens of GB and fails to
@@ -314,23 +361,19 @@ llama_stack_status embed_one(llama_stack_engine *engine, const char *text, float
     }
     llama_memory_clear(llama_get_memory(engine->ctx), true);
     const enum llama_pooling_type pooling = llama_pooling_type(engine->ctx);
-    batch_holder b(n);
-    b.batch.n_tokens = n;
-    for (int32_t i = 0; i < n; i++) {
-        b.batch.token[i] = tokens[(size_t)i];
-        b.batch.pos[i] = i;
-        b.batch.n_seq_id[i] = 1;
-        b.batch.seq_id[i][0] = 0;
-        b.batch.logits[i] = (pooling == LLAMA_POOLING_TYPE_NONE) ? (i == n - 1) : 1;
+    batch_ptr b = make_batch(engine->ctx);
+    if (!fill_batch(b.get(), tokens.data(), n, 0, [&](int32_t i) {
+            return pooling == LLAMA_POOLING_TYPE_NONE ? i == n - 1 : true;
+        })) {
+        return LLAMA_STACK_RUNTIME;
     }
-    int32_t rc;
-    if (llama_model_has_encoder(engine->model) && !llama_model_has_decoder(engine->model)) {
-        rc = llama_encode(engine->ctx, b.batch);
-    } else {
-        rc = llama_decode(engine->ctx, b.batch);
-    }
+    const bool encoder_only =
+        llama_model_has_encoder(engine->model) && !llama_model_has_decoder(engine->model);
+    const int32_t rc = llama_process(
+        engine->ctx, encoder_only ? LLAMA_PROCESS_TYPE_ENCODE : LLAMA_PROCESS_TYPE_DECODE,
+        b.get());
     if (rc != 0) {
-        set_errorf("llama_decode/encode failed (%d)", rc);
+        set_errorf("llama_process failed (%d)", rc);
         return LLAMA_STACK_RUNTIME;
     }
     const float *emb = llama_get_embeddings_seq(engine->ctx, 0);
@@ -517,6 +560,270 @@ sample_result sample_next(llama_sampler *grmr, llama_sampler *chain, llama_conte
     return sample_result::sampled;
 }
 
+// UTF-8 of the generated text (llama-cpp#24). Tokens are byte pieces: one
+// character can span several tokens (byte-fallback SPM, byte-level BPE), and
+// a model can emit bytes that are not UTF-8 at all. Appends S[FROM, N) to OUT
+// as valid UTF-8: each ill-formed sequence becomes one U+FFFD per maximal
+// subpart (as llama-server, WHATWG and Python's errors="replace"). An
+// incomplete sequence at the end stops the scan, unless FINAL: then it is one
+// U+FFFD too. → the index of S where the scan stopped.
+size_t utf8_append(const char *s, size_t from, size_t n, bool final, std::string &out) {
+    static const char REPLACEMENT[] = "\xEF\xBF\xBD";
+    size_t i = from;
+    while (i < n) {
+        const unsigned char c = (unsigned char)s[i];
+        size_t len;
+        unsigned char lo = 0x80, hi = 0xBF;  // range of the second byte
+        if (c < 0x80) {
+            out.push_back((char)c);
+            i++;
+            continue;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+            if (c == 0xE0) {
+                lo = 0xA0;
+            } else if (c == 0xED) {
+                hi = 0x9F;
+            }
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+            if (c == 0xF0) {
+                lo = 0x90;
+            } else if (c == 0xF4) {
+                hi = 0x8F;
+            }
+        } else {
+            out.append(REPLACEMENT);
+            i++;
+            continue;
+        }
+        size_t k = 1;
+        for (; k < len && i + k < n; k++) {
+            const unsigned char b = (unsigned char)s[i + k];
+            if (k == 1 ? (b < lo || b > hi) : (b < 0x80 || b > 0xBF)) {
+                break;
+            }
+        }
+        if (k == len) {
+            out.append(s + i, len);
+            i += len;
+        } else if (i + k == n) {  // a valid start, cut off by the end
+            if (!final) {
+                return i;
+            }
+            out.append(REPLACEMENT);
+            return n;
+        } else {
+            out.append(REPLACEMENT);
+            i += k;
+        }
+    }
+    return n;
+}
+
+// One completion, a token at a time (llama-cpp#22): llama_stack_stream_* and
+// the complete functions. Owns its samplers and batch, so stream_free (or
+// the destructor on an error) releases them whatever the caller did between
+// steps.
+struct stream_state {
+    llama_stack_engine *engine = nullptr;
+    const llama_vocab *vocab = nullptr;
+    sampler_ptr grmr;
+    sampler_ptr smpl;
+    batch_ptr b;
+    std::vector<llama_token_data> cur;
+    std::vector<llama_token> gen;
+    int32_t n_prompt = 0;
+    int32_t pos = 0;
+    int32_t max_tokens = 0;
+    int32_t n_vocab = 0;
+    bool done = false;     // generation ended by itself (end-of-generation, a limit)
+    std::string text;      // valid UTF-8 of detok(gen)[0, raw_used)
+    size_t raw_used = 0;
+    size_t emitted = 0;    // bytes of TEXT handed out as pieces
+    std::string piece;
+};
+
+llama_stack_status stream_begin(llama_stack_engine *engine, const char *prompt,
+                                const llama_stack_complete_params *params,
+                                std::unique_ptr<stream_state> &out) {
+    if (!engine || !engine->ctx || !prompt) {
+        set_error("complete requires engine and prompt");
+        return LLAMA_STACK_INVALID;
+    }
+    llama_stack_complete_params defaults;
+    std::memset(&defaults, 0, sizeof(defaults));
+    defaults.max_tokens = 32;
+    if (!params) {
+        params = &defaults;
+    }
+    const float temperature = params->temperature;
+    const char *grammar = (params->grammar && params->grammar[0]) ? params->grammar : nullptr;
+    const char *grammar_root =
+        (params->grammar_root && params->grammar_root[0]) ? params->grammar_root : "root";
+    const llama_stack_grammar *parsed = params->parsed;
+    std::unique_ptr<stream_state> st(new stream_state());
+    st->engine = engine;
+    st->max_tokens = params->max_tokens > 0 ? params->max_tokens : 32;
+    llama_set_embeddings(engine->ctx, false);
+    st->vocab = llama_model_get_vocab(engine->model);
+    std::vector<llama_token> prompt_toks;
+    if (!tokenize(st->vocab, prompt, prompt_toks)) {
+        set_error("tokenize failed");
+        return LLAMA_STACK_RUNTIME;
+    }
+    st->n_prompt = (int32_t)prompt_toks.size();
+    if (st->n_prompt == 0) {
+        set_error("empty prompt");
+        return LLAMA_STACK_INVALID;
+    }
+    if (st->n_prompt >= engine->n_ctx) {
+        set_error("prompt longer than n_ctx");
+        return LLAMA_STACK_INVALID;
+    }
+    // The grammar is its own sampler, applied before the chain (sample_next).
+    // Parse it before decoding: a bad grammar costs no decode.
+    if (parsed && parsed->smpl) {
+        st->grmr.reset(llama_sampler_clone(parsed->smpl));
+        if (!st->grmr) {
+            set_error("grammar clone failed");
+            return LLAMA_STACK_RUNTIME;
+        }
+    } else if (grammar) {
+        st->grmr.reset(llama_sampler_init_grammar(st->vocab, grammar, grammar_root));
+        if (!st->grmr) {
+            set_error("grammar parse failed");
+            return LLAMA_STACK_INVALID;
+        }
+    }
+    st->smpl.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    if (!st->smpl) {
+        set_error("sampler chain init failed");
+        return LLAMA_STACK_RUNTIME;
+    }
+    if (temperature <= 0.0f) {
+        llama_sampler_chain_add(st->smpl.get(), llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(st->smpl.get(), llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(st->smpl.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+    llama_memory_clear(llama_get_memory(engine->ctx), true);
+    st->b = make_batch(engine->ctx);
+    const int32_t n_prompt = st->n_prompt;
+    if (!fill_batch(st->b.get(), prompt_toks.data(), n_prompt, 0,
+                    [&](int32_t i) { return i == n_prompt - 1; })) {
+        return LLAMA_STACK_RUNTIME;
+    }
+    const int32_t rc = llama_process(engine->ctx, LLAMA_PROCESS_TYPE_DECODE, st->b.get());
+    if (rc != 0) {
+        set_errorf("llama_process failed (%d)", rc);
+        return LLAMA_STACK_RUNTIME;
+    }
+    st->n_vocab = llama_vocab_n_tokens(st->vocab);
+    st->gen.reserve((size_t)st->max_tokens);
+    st->pos = st->n_prompt;
+    out = std::move(st);
+    return LLAMA_STACK_OK;
+}
+
+// Adds the complete characters of detok(gen) since the last call to
+// st.text (all of them, an incomplete tail as U+FFFD, once st.done).
+llama_stack_status stream_sync_text(stream_state &st) {
+    c_string now = detok(st.vocab, st.gen);
+    if (!now) {
+        set_error("detokenize failed");
+        return LLAMA_STACK_RUNTIME;
+    }
+    const size_t n = std::strlen(now.get());
+    if (st.raw_used <= n) {
+        st.raw_used = utf8_append(now.get(), st.raw_used, n, st.done, st.text);
+    }
+    return LLAMA_STACK_OK;
+}
+
+// One token. With WANT_PIECE, st.piece is the text it adds: whole UTF-8
+// characters only, so it may be empty; once st.done, also the rest.
+llama_stack_status stream_step(stream_state &st, bool want_piece) {
+    st.piece.clear();
+    if (!st.done) {
+        if ((int32_t)st.gen.size() >= st.max_tokens || st.pos >= st.engine->n_ctx) {
+            st.done = true;
+        } else {
+            llama_token id = LLAMA_TOKEN_NULL;
+            switch (sample_next(st.grmr.get(), st.smpl.get(), st.engine->ctx, st.n_vocab, st.cur,
+                                &id)) {
+            case sample_result::sampled:
+                break;
+            case sample_result::dead_end:
+                dead_end_error(st.vocab, st.gen);
+                return LLAMA_STACK_RUNTIME;
+            case sample_result::failed:
+                return LLAMA_STACK_RUNTIME;
+            }
+            // The grammar allows end-of-generation only once it is complete, so a
+            // grammar-constrained completion stops here with a full sentence.
+            // Accept once, on each sampler: the grammar advances by the piece.
+            if (llama_vocab_is_eog(st.vocab, id)) {
+                st.done = true;
+            } else {
+                if (st.grmr) {
+                    llama_sampler_accept(st.grmr.get(), id);
+                }
+                llama_sampler_accept(st.smpl.get(), id);
+                st.gen.push_back(id);
+                if ((int32_t)st.gen.size() >= st.max_tokens || st.pos >= st.engine->n_ctx - 1) {
+                    st.done = true;  // no decode for a token nothing will follow
+                } else {
+                    if (!fill_batch(st.b.get(), &id, 1, st.pos++, [](int32_t) { return true; })) {
+                        return LLAMA_STACK_RUNTIME;
+                    }
+                    if (llama_process(st.engine->ctx, LLAMA_PROCESS_TYPE_DECODE, st.b.get()) != 0) {
+                        st.done = true;
+                    }
+                }
+            }
+        }
+    } else if (!want_piece) {
+        return LLAMA_STACK_OK;
+    }
+    if (want_piece) {
+        const llama_stack_status s = stream_sync_text(st);
+        if (s != LLAMA_STACK_OK) {
+            return s;
+        }
+        st.piece.assign(st.text, st.emitted, std::string::npos);
+        st.emitted = st.text.size();
+    }
+    return LLAMA_STACK_OK;
+}
+
+// The text so far as a malloc'd string, and the token counts. A stream that
+// ended by itself gives all of it; one stopped early gives what its pieces
+// gave (an incomplete character at the end is left out).
+llama_stack_status stream_finish(stream_state &st, char **out_text, int32_t *prompt_tokens,
+                                 int32_t *completion_tokens) {
+    const llama_stack_status s = stream_sync_text(st);
+    if (s != LLAMA_STACK_OK) {
+        return s;
+    }
+    char *copy = (char *)std::malloc(st.text.size() + 1);
+    if (!copy) {
+        throw std::bad_alloc();
+    }
+    std::memcpy(copy, st.text.data(), st.text.size());
+    copy[st.text.size()] = 0;
+    *out_text = copy;
+    if (prompt_tokens) {
+        *prompt_tokens = st.n_prompt;
+    }
+    if (completion_tokens) {
+        *completion_tokens = (int32_t)st.gen.size();
+    }
+    return LLAMA_STACK_OK;
+}
+
 llama_stack_status complete_impl(llama_stack_engine *engine, const char *prompt,
                                  const llama_stack_complete_params *params,
                                  llama_stack_token_cb on_token, void *user, char **out_text,
@@ -532,144 +839,21 @@ llama_stack_status complete_impl(llama_stack_engine *engine, const char *prompt,
     if (completion_tokens) {
         *completion_tokens = 0;
     }
-    llama_stack_complete_params defaults;
-    std::memset(&defaults, 0, sizeof(defaults));
-    defaults.max_tokens = 32;
-    if (!params) {
-        params = &defaults;
+    std::unique_ptr<stream_state> st;
+    llama_stack_status s = stream_begin(engine, prompt, params, st);
+    if (s != LLAMA_STACK_OK) {
+        return s;
     }
-    const int32_t max_tokens = params->max_tokens > 0 ? params->max_tokens : 32;
-    const float temperature = params->temperature;
-    const char *grammar = (params->grammar && params->grammar[0]) ? params->grammar : nullptr;
-    const char *grammar_root =
-        (params->grammar_root && params->grammar_root[0]) ? params->grammar_root : "root";
-    const llama_stack_grammar *parsed = params->parsed;
-    llama_set_embeddings(engine->ctx, false);
-    const llama_vocab *vocab = llama_model_get_vocab(engine->model);
-    std::vector<llama_token> prompt_toks;
-    if (!tokenize(vocab, prompt, prompt_toks)) {
-        set_error("tokenize failed");
-        return LLAMA_STACK_RUNTIME;
-    }
-    const int32_t n_prompt = (int32_t)prompt_toks.size();
-    if (n_prompt == 0) {
-        set_error("empty prompt");
-        return LLAMA_STACK_INVALID;
-    }
-    if (n_prompt >= engine->n_ctx) {
-        set_error("prompt longer than n_ctx");
-        return LLAMA_STACK_INVALID;
-    }
-    // The grammar is its own sampler, applied before the chain (sample_next).
-    // Parse it before decoding: a bad grammar costs no decode.
-    sampler_ptr grmr;
-    if (parsed && parsed->smpl) {
-        grmr.reset(llama_sampler_clone(parsed->smpl));
-        if (!grmr) {
-            set_error("grammar clone failed");
-            return LLAMA_STACK_RUNTIME;
+    while (!st->done) {
+        s = stream_step(*st, on_token != nullptr);
+        if (s != LLAMA_STACK_OK) {
+            return s;
         }
-    } else if (grammar) {
-        grmr.reset(llama_sampler_init_grammar(vocab, grammar, grammar_root));
-        if (!grmr) {
-            set_error("grammar parse failed");
-            return LLAMA_STACK_INVALID;
-        }
-    }
-    sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
-    if (!smpl) {
-        set_error("sampler chain init failed");
-        return LLAMA_STACK_RUNTIME;
-    }
-    if (temperature <= 0.0f) {
-        llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
-    } else {
-        llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(temperature));
-        llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-    }
-    llama_memory_clear(llama_get_memory(engine->ctx), true);
-    batch_holder b(engine->n_ctx);
-    b.batch.n_tokens = n_prompt;
-    for (int32_t i = 0; i < n_prompt; i++) {
-        b.batch.token[i] = prompt_toks[(size_t)i];
-        b.batch.pos[i] = i;
-        b.batch.n_seq_id[i] = 1;
-        b.batch.seq_id[i][0] = 0;
-        b.batch.logits[i] = (i == n_prompt - 1);
-    }
-    int32_t rc = llama_decode(engine->ctx, b.batch);
-    if (rc != 0) {
-        set_errorf("llama_decode failed (%d)", rc);
-        return LLAMA_STACK_RUNTIME;
-    }
-    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-    std::vector<llama_token_data> cur;
-    std::vector<llama_token> gen;
-    gen.reserve((size_t)max_tokens);
-    int32_t pos = n_prompt;
-    size_t emitted = 0;
-    for (int32_t i = 0; i < max_tokens && pos < engine->n_ctx; i++) {
-        llama_token id = LLAMA_TOKEN_NULL;
-        switch (sample_next(grmr.get(), smpl.get(), engine->ctx, n_vocab, cur, &id)) {
-        case sample_result::sampled:
-            break;
-        case sample_result::dead_end:
-            dead_end_error(vocab, gen);
-            return LLAMA_STACK_RUNTIME;
-        case sample_result::failed:
-            return LLAMA_STACK_RUNTIME;
-        }
-        // The grammar allows end-of-generation only once it is complete, so a
-        // grammar-constrained completion stops here with a full sentence.
-        // Accept once, on each sampler: the grammar advances by the piece.
-        if (llama_vocab_is_eog(vocab, id)) {
-            break;
-        }
-        if (grmr) {
-            llama_sampler_accept(grmr.get(), id);
-        }
-        llama_sampler_accept(smpl.get(), id);
-        gen.push_back(id);
-        if (on_token) {
-            c_string now = detok(vocab, gen);
-            if (!now) {
-                set_error("detokenize failed");
-                return LLAMA_STACK_RUNTIME;
-            }
-            const size_t now_len = std::strlen(now.get());
-            int32_t stop = 0;
-            if (now_len > emitted) {
-                stop = on_token(now.get() + emitted, user);
-                emitted = now_len;
-            }
-            if (stop) {
-                break;
-            }
-        }
-        b.batch.n_tokens = 1;
-        b.batch.token[0] = id;
-        b.batch.pos[0] = pos++;
-        b.batch.n_seq_id[0] = 1;
-        b.batch.seq_id[0][0] = 0;
-        b.batch.logits[0] = 1;
-        rc = llama_decode(engine->ctx, b.batch);
-        if (rc != 0) {
+        if (on_token && !st->piece.empty() && on_token(st->piece.c_str(), user)) {
             break;
         }
     }
-    c_string text = detok(vocab, gen);
-    if (!text) {
-        set_error("detokenize failed");
-        return LLAMA_STACK_RUNTIME;
-    }
-    *out_text = text.release();
-    if (prompt_tokens) {
-        *prompt_tokens = n_prompt;
-    }
-    if (completion_tokens) {
-        *completion_tokens = (int32_t)gen.size();
-    }
-    return LLAMA_STACK_OK;
+    return stream_finish(*st, out_text, prompt_tokens, completion_tokens);
 }
 
 llama_stack_status grammar_parse_impl(llama_stack_engine *engine, const char *grammar,
@@ -724,6 +908,12 @@ int32_t llama_stack_log_level(int32_t level) {
         return g_log_level.load();
     }
     return g_log_level.exchange(level);
+}
+
+void llama_stack_log_set(llama_stack_log_cb cb, void *user) {
+    std::lock_guard<std::mutex> lock(g_log_sink_mutex);
+    g_log_sink = cb;
+    g_log_sink_user = user;
 }
 
 llama_stack_status llama_stack_load(const char *model_path, const llama_stack_load_params *params,
@@ -800,6 +990,61 @@ llama_stack_status llama_stack_complete_stream(llama_stack_engine *engine, const
         return complete_impl(engine, prompt, params, on_token, user, out_text, prompt_tokens,
                              completion_tokens);
     });
+}
+
+llama_stack_status llama_stack_stream_begin(llama_stack_engine *engine, const char *prompt,
+                                            const llama_stack_complete_params *params,
+                                            llama_stack_stream **out) {
+    if (!out) {
+        set_error("stream_begin requires out");
+        return LLAMA_STACK_INVALID;
+    }
+    *out = nullptr;
+    return guard([&]() {
+        std::unique_ptr<stream_state> st;
+        const llama_stack_status s = stream_begin(engine, prompt, params, st);
+        if (s == LLAMA_STACK_OK) {
+            *out = reinterpret_cast<llama_stack_stream *>(st.release());
+        }
+        return s;
+    });
+}
+
+llama_stack_status llama_stack_stream_next(llama_stack_stream *stream, const char **piece,
+                                           int32_t *done) {
+    if (!stream || !piece || !done) {
+        set_error("stream_next requires stream, piece, and done");
+        return LLAMA_STACK_INVALID;
+    }
+    stream_state &st = *reinterpret_cast<stream_state *>(stream);
+    *piece = "";
+    *done = 0;
+    return guard([&]() {
+        const llama_stack_status s = stream_step(st, true);
+        if (s == LLAMA_STACK_OK) {
+            *piece = st.piece.c_str();
+            *done = st.done ? 1 : 0;
+        }
+        return s;
+    });
+}
+
+llama_stack_status llama_stack_stream_finish(llama_stack_stream *stream, char **out_text,
+                                             int32_t *prompt_tokens,
+                                             int32_t *completion_tokens) {
+    if (!stream || !out_text) {
+        set_error("stream_finish requires stream and out_text");
+        return LLAMA_STACK_INVALID;
+    }
+    *out_text = nullptr;
+    return guard([&]() {
+        return stream_finish(*reinterpret_cast<stream_state *>(stream), out_text, prompt_tokens,
+                             completion_tokens);
+    });
+}
+
+void llama_stack_stream_free(llama_stack_stream *stream) {
+    guard_void([&]() { delete reinterpret_cast<stream_state *>(stream); });
 }
 
 void llama_stack_string_free(char *s) {

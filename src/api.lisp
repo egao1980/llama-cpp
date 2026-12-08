@@ -35,6 +35,24 @@ from the environment when libllamastack loads (llama-cpp#44)."
     (%log-level code)
     level))
 
+(defun log-function ()
+  "The function llama.cpp / ggml log messages go to instead of stderr, or
+NIL (stderr). See (SETF LOG-FUNCTION)."
+  *log-function*)
+
+(defun (setf log-function) (fn)
+  "Send llama.cpp / ggml messages at LOG-LEVEL or above to FN, a function
+of (LEVEL TEXT): LEVEL is :DEBUG, :INFO, :WARN or :ERROR, TEXT one message or
+a piece of one (often ending in a newline). NIL sends them to stderr again.
+FN may run on any thread that logs and must return normally: an error in it
+is dropped. LOG-LEVEL still filters, and its default :NONE passes nothing
+\(llama-cpp#46)."
+  (check-type fn (or null function symbol))
+  (ensure-llama)
+  (setf *log-function* fn)
+  (%log-set (if fn (callback %log-cb) (null-pointer)) (null-pointer))
+  fn)
+
 (defun %check (status op)
   (unless (eq status :ok)
     (error 'llama-error
@@ -302,11 +320,37 @@ from the environment when libllamastack loads (llama-cpp#44)."
         (when g-ptr (foreign-string-free g-ptr))
         (when r-ptr (foreign-string-free r-ptr))))))
 
+(defun %complete-stepwise (engine-ptr prompt params on-token out pt ct)
+  "Run the completion with llama_stack_stream_*: ON-TOKEN runs between C
+calls, so it may signal or exit non-locally and the stream is still freed
+\(llama-cpp#22). Fills OUT / PT / CT like llama_stack_complete_ex."
+  (with-foreign-objects ((stream :pointer)
+                         (piece :pointer)
+                         (done :int32))
+    (setf (mem-ref stream :pointer) (null-pointer))
+    (unwind-protect
+         (progn
+           (%check (%stream-begin engine-ptr prompt params stream) "llama_stack_stream_begin")
+           (let ((s (mem-ref stream :pointer)))
+             (loop
+               (%check (%stream-next s piece done) "llama_stack_stream_next")
+               (let ((p (foreign-string-to-lisp (mem-ref piece :pointer))))
+                 (when (or (and (plusp (length p)) (funcall on-token p))
+                           (/= 0 (mem-ref done :int32)))
+                   (return))))
+             (%check (%stream-finish s out pt ct) "llama_stack_stream_finish")))
+      (let ((s (mem-ref stream :pointer)))
+        (unless (null-pointer-p s)
+          (%stream-free s))))))
+
 (defun complete (engine prompt &key (max-tokens 32) (temperature 0.0)
                   grammar grammar-root parsed on-token)
   "Blocking completion. GRAMMAR is GBNF (GRAMMAR-ROOT defaults to \"root\").
    PARSED is a llama-grammar from PARSE-GRAMMAR (wins over GRAMMAR).
    ON-TOKEN is (lambda (piece)) per detok delta; non-NIL return stops.
+   Pieces hold whole characters and join to TEXT; ill-formed or cut-off
+   UTF-8 at the end becomes U+FFFD (llama-cpp#24). ON-TOKEN may signal or
+   exit non-locally: the native completion is freed first (llama-cpp#22).
    → (values text prompt-tokens completion-tokens)."
   (let ((e (ensure-engine engine))
         (g (and grammar (plusp (length grammar)) grammar))
@@ -334,16 +378,9 @@ from the environment when libllamastack loads (llama-cpp#44)."
       (%with-foreign-floats
         (cond
           (on-token
-           (let ((*on-token-fn* on-token)
-                 (*on-token-error* nil))
-             (%with-complete-params max-tokens temperature g root pg
-               (lambda (params)
-                 (%check (%complete-stream (engine-pointer e) prompt params
-                                           (callback %token-cb) (null-pointer)
-                                           out pt ct)
-                         "llama_stack_complete_stream")))
-             (when *on-token-error*
-               (error *on-token-error*))))
+           (%with-complete-params max-tokens temperature g root pg
+             (lambda (params)
+               (%complete-stepwise (engine-pointer e) prompt params on-token out pt ct))))
           ((or g pg (complete-ex-available-p))
            (%with-complete-params max-tokens temperature g root pg
              (lambda (params)

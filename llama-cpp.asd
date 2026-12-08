@@ -1,5 +1,5 @@
 (defsystem "llama-cpp"
-  :version "0.2.7"
+  :version "0.3.0"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
   :author "egao1980"
   :license "MIT"
@@ -56,7 +56,9 @@
                ;; llama-cpp#18: exit with a live engine (same child SBCL).
                (:file "exit-test")
                ;; llama-cpp#16: the GGUF's raw chat template.
-               (:file "chat-template-test"))
+               (:file "chat-template-test")
+               ;; llama-cpp#24 / #22 / #46: UTF-8 pieces, step-wise COMPLETE, LOG-FUNCTION.
+               (:file "stream-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

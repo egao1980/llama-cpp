@@ -212,7 +212,7 @@
         (describe-child result code err))))
 
 (deftest streamed-grammar-pieces-join-to-the-text
-  ;; :on-token (llama_stack_complete_stream) takes the same sampler path.
+  ;; :on-token (llama_stack_stream_*) takes the same sampler path.
   (with-grammar-child ((result code err) *yes-no-grammar* :mode :stream)
     (ok (and (eq (first result) :ok)
              (yes-or-no-p* (first (second result)))
