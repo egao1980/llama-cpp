@@ -1,9 +1,10 @@
 (in-package #:llama-cpp)
 
-(defconstant +llama-stack-abi-version+ 6
+(defconstant +llama-stack-abi-version+ 7
   "The libllamastack ABI this binding needs (include/llama-stack.h). ABI 5
 adds llama_stack_model (llama-cpp#31), ABI 6 llama_stack_log_level
-\(llama-cpp#44). LOAD-LLAMA refuses an older shim.")
+\(llama-cpp#44), ABI 7 llama_stack_stream_* (llama-cpp#22, #24) and
+llama_stack_log_set (llama-cpp#46). LOAD-LLAMA refuses an older shim.")
 
 (defcenum llama-stack-status
   (:ok 0)
@@ -175,6 +176,25 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent or too old."
   (completion-tokens :pointer))
 (defcfun ("llama_stack_string_free" %string-free) :void
   (s :pointer))
+(defcfun ("llama_stack_stream_begin" %stream-begin) llama-stack-status
+  (engine :pointer)
+  (prompt :string)
+  (params :pointer)
+  (out :pointer))
+(defcfun ("llama_stack_stream_next" %stream-next) llama-stack-status
+  (stream :pointer)
+  (piece :pointer)
+  (done :pointer))
+(defcfun ("llama_stack_stream_finish" %stream-finish) llama-stack-status
+  (stream :pointer)
+  (out-text :pointer)
+  (prompt-tokens :pointer)
+  (completion-tokens :pointer))
+(defcfun ("llama_stack_stream_free" %stream-free) :void
+  (stream :pointer))
+(defcfun ("llama_stack_log_set" %log-set) :void
+  (cb :pointer)
+  (user :pointer))
 (defcfun ("llama_stack_grammar_parse" %grammar-parse) llama-stack-status
   (engine :pointer)
   (grammar :string)
@@ -215,21 +235,20 @@ signals LLAMA-NOT-LOADED while libllamastack is still absent or too old."
   (lstrip :int32)
   (special :uint8))
 
-(defvar *on-token-fn* nil)
-(defvar *on-token-error* nil)
+(defvar *log-function* nil
+  "Global (lambda (level text)) for llama.cpp / ggml log messages, or NIL.
+See LOG-FUNCTION.")
 
-(defcallback %token-cb :int32 ((piece :pointer) (user :pointer))
+(defcallback %log-cb :void ((level :int32) (text :pointer) (user :pointer))
   (declare (ignore user))
-  (handler-case
-      (let ((s (if (or (null piece) (null-pointer-p piece))
-                   ""
-                   (foreign-string-to-lisp piece))))
-        (if (and *on-token-fn* (funcall *on-token-fn* s))
-            1
-            0))
-    (error (e)
-      (setf *on-token-error* e)
-      1)))
+  ;; Runs under llama.cpp's C++ frames, maybe on a thread of its own: no
+  ;; error or non-local exit may leave it.
+  (let ((fn *log-function*))
+    (when (and fn (not (null-pointer-p text)))
+      (ignore-errors
+       (funcall fn
+                (case level (1 :debug) (2 :info) (3 :warn) (t :error))
+                (foreign-string-to-lisp text))))))
 
 (defun complete-ex-available-p ()
   "T when the loaded libllamastack exports llama_stack_complete_ex (ABI 2)."

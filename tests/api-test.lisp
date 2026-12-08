@@ -1,7 +1,7 @@
 (in-package #:llama-cpp/tests)
 
 (deftest abi-pin
-  (ok (= 6 llama-cpp:+llama-stack-abi-version+)))
+  (ok (= 7 llama-cpp:+llama-stack-abi-version+)))
 
 ;;; llama-cpp#31: the loaded shim passes the load-time ABI check and exports
 ;;; llama_stack_model, which MODEL-CHAT-TEMPLATE and the vocabulary calls use.
