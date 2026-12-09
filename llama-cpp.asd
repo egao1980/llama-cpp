@@ -1,7 +1,7 @@
 (defsystem "llama-cpp"
   :version "0.3.0"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
   :depends-on ("cffi" "trivial-garbage")
