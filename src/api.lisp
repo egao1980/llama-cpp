@@ -60,14 +60,19 @@ is dropped. LOG-LEVEL still filters, and its default :NONE passes nothing
            :message (format nil "~a: ~a" op (or (%last-error) status)))))
 
 (defvar *live-pointers*
-  (make-hash-table :test 'eql #+sbcl :synchronized #+sbcl t)
+  (make-hash-table :test 'eql)
   "Address → (kind . weak pointer to the Lisp handle) for every native engine
-   (:engine) and grammar (:grammar) not yet freed.")
+   (:engine) and grammar (:grammar) not yet freed. Guarded by
+   *LIVE-POINTERS-LOCK*.")
+
+(defvar *live-pointers-lock*
+  (concurrency-protocol:make-lock :name "llama-cpp-live-pointers"))
 
 (defun %track-native (kind pointer handle)
   "Record POINTER (KIND :engine or :grammar) as live, owned by HANDLE."
-  (setf (gethash (pointer-address pointer) *live-pointers*)
-        (cons kind (tg:make-weak-pointer handle)))
+  (concurrency-protocol:with-lock (*live-pointers-lock*)
+    (setf (gethash (pointer-address pointer) *live-pointers*)
+          (cons kind (tg:make-weak-pointer handle))))
   handle)
 
 (defun %release-native (kind pointer)
@@ -75,7 +80,8 @@ is dropped. LOG-LEVEL still filters, and its default :NONE passes nothing
    it, so FREE-*, a finalizer and FREE-LIVE-HANDLES never double-free.
    → T when this call freed it."
   (when (and pointer (not (null-pointer-p pointer))
-             (remhash (pointer-address pointer) *live-pointers*))
+             (concurrency-protocol:with-lock (*live-pointers-lock*)
+               (remhash (pointer-address pointer) *live-pointers*)))
     (%with-foreign-floats
       (ecase kind
         (:engine (%free pointer))
@@ -402,17 +408,18 @@ calls, so it may signal or exit non-locally and the stream is still freed
 
 (defun free-live-handles ()
   "Free every engine and grammar not yet freed: grammars first, then engines.
-   Their Lisp handles read as freed afterwards. Runs on exit (SBCL
-   SB-EXT:*EXIT-HOOKS*, CCL *LISP-CLEANUP-FUNCTIONS*) and before an image dump,
-   so C atexit never destroys ggml's statics under a live model
-   (llama-cpp#18). → the number of handles freed."
+   Their Lisp handles read as freed afterwards. Runs on exit (PROCESS-PROTOCOL
+   ADD-EXIT-HOOK: SBCL, CCL, ECL, ABCL and Miser) and before an image dump, so
+   C atexit never destroys ggml's statics under a live model (llama-cpp#18).
+   → the number of handles freed."
   (let ((grammars '())
         (engines '()))
-    (maphash (lambda (address entry)
-               (if (eq (car entry) :grammar)
-                   (push (cons address (cdr entry)) grammars)
-                   (push (cons address (cdr entry)) engines)))
-             *live-pointers*)
+    (concurrency-protocol:with-lock (*live-pointers-lock*)
+      (maphash (lambda (address entry)
+                 (if (eq (car entry) :grammar)
+                     (push (cons address (cdr entry)) grammars)
+                     (push (cons address (cdr entry)) engines)))
+               *live-pointers*))
     (flet ((release (kind items)
              (loop for (address . weak) in items
                    for handle = (tg:weak-pointer-value weak)
@@ -433,7 +440,6 @@ calls, so it may signal or exit non-locally and the stream is still freed
 
 (progn
   ;; Exit: free native handles before C atexit tears ggml/Metal down (#18).
-  #+sbcl (pushnew '%free-live-handles-hook sb-ext:*exit-hooks*)
-  #+ccl (pushnew '%free-live-handles-hook ccl::*lisp-cleanup-functions*))
+  (process-protocol:add-exit-hook '%free-live-handles-hook))
 
 (uiop:register-image-dump-hook '%free-live-handles-hook)

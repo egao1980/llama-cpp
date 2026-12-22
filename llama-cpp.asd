@@ -1,10 +1,13 @@
 (defsystem "llama-cpp"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
-  :depends-on ("cffi" "trivial-garbage")
+  :depends-on ((:version "concurrency-protocol" "0.2.0")
+               "cffi"
+               (:version "process-protocol" "0.8.0")
+               "trivial-garbage")
   :serial t
   :pathname "src"
   :components ((:file "package")

@@ -1,5 +1,14 @@
 (in-package #:llama-cpp/tests)
 
+(deftest exit-hook-is-registered-portably
+  ;; llama-cpp#48: the exit hook goes through process-protocol, so CCL, ECL,
+  ;; ABCL and Miser register it too (not only SBCL's sb-ext:*exit-hooks*).
+  (ok (process-protocol:exit-hooks-supported-p))
+  (ok (= 1 (count 'llama-cpp::%free-live-handles-hook
+                  (process-protocol:exit-hooks)))
+      "one FREE-LIVE-HANDLES hook in the portable exit-hook list")
+  (ok (functionp (symbol-function 'llama-cpp::%free-live-handles-hook))))
+
 (deftest abi-pin
   (ok (= 7 llama-cpp:+llama-stack-abi-version+)))
 
