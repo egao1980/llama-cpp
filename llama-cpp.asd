@@ -48,7 +48,7 @@
   :properties (:cl-repo (:provides ("llama-cpp"))))
 
 (defsystem "llama-cpp/tests"
-  :depends-on ("llama-cpp" "rove")
+  :depends-on ("llama-cpp" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
