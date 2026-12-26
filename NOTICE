@@ -9,4 +9,11 @@ user-mode libraries (cudart / cublas / cublasLt). Those binaries are NVIDIA
 CUDA Toolkit redistributables, not MIT. The NVIDIA driver (libcuda / nvcuda)
 and Vulkan ICDs are never shipped.
 
+Their Vulkan backend (libggml-vulkan / ggml-vulkan) links Shaderc, glslang and
+SPIRV-Tools statically since llama.cpp v1.2.0 (Apache-2.0; glslang also has
+BSD, MIT and other parts, see its LICENSE.txt):
+https://github.com/google/shaderc
+https://github.com/KhronosGroup/glslang
+https://github.com/KhronosGroup/SPIRV-Tools
+
 See include/PROVENANCE.md.

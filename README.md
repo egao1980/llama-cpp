@@ -1,6 +1,6 @@
 # llama-cpp
 
-CFFI + native overlays for [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp). Not the LLM protocol.
+CFFI + native overlays for [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp). Not the LLM protocol. Current pin: llama.cpp **v1.2.0** (llama-cpp 0.3.2).
 
 Lisp binds **`include/llama-stack.h`** (`libllamastack`), a small stable ABI. `llama.h` structs are not imported — they churn. Loading checks the shim's ABI (`llama_stack_abi_version`): an older shim than `+llama-stack-abi-version+` signals `llama-not-loaded`, a newer one warns. Overlay also stages `libllama` + `libggml*`.
 

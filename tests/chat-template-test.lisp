@@ -14,39 +14,40 @@
   (ok (signals (llama-cpp:model-chat-template "not-an-engine")
                'llama-cpp:llama-error)))
 
-(defun call-with-engine (path fn)
-  (let ((engine (llama-cpp:load-engine :model-path path :n-ctx 256)))
-    (unwind-protect (funcall fn engine)
-      (llama-cpp:free-engine engine))))
+(deffixture spm-engine ()
+  "An engine on LLAMA_CPP_TEST_MODEL (stories260K), freed afterwards."
+  (let ((engine (llama-cpp:load-engine :model-path (model-path) :n-ctx 256)))
+    (yield engine)
+    (llama-cpp:free-engine engine)))
+
+(deffixture chat-engine ()
+  "An engine on LLAMA_CPP_TEST_CHAT_MODEL (SmolLM2-135M-Instruct), freed afterwards."
+  (let ((engine (llama-cpp:load-engine :model-path (chat-model-path) :n-ctx 256)))
+    (yield engine)
+    (llama-cpp:free-engine engine)))
 
 ;;; stories260K (LLAMA_CPP_TEST_MODEL, CI) has no tokenizer.chat_template.
 (deftest model-chat-template-absent
-  (let ((path (model-path)))
-    (if (not path)
-        (skip "LLAMA_CPP_TEST_MODEL not set")
-        (call-with-engine
-         path
-         (lambda (engine)
-           (ok (null (llama-cpp:model-chat-template engine)))
-           (ok (null (llama-cpp:model-chat-template engine :name "tool_use")))
-           (llama-cpp:free-engine engine)
-           (ok (signals (llama-cpp:model-chat-template engine)
-                        'llama-cpp:llama-error)
-               "freed engine"))))))
+  (if (not (model-path))
+      (skip "LLAMA_CPP_TEST_MODEL not set")
+      (with-fixture (engine spm-engine)
+        (ok (null (llama-cpp:model-chat-template engine)))
+        (ok (null (llama-cpp:model-chat-template engine :name "tool_use")))
+        (llama-cpp:free-engine engine)
+        (ok (signals (llama-cpp:model-chat-template engine)
+                     'llama-cpp:llama-error)
+            "freed engine"))))
 
 ;;; SmolLM2-135M-Instruct (LLAMA_CPP_TEST_CHAT_MODEL): its ChatML template,
 ;;; as in HuggingFaceTB/SmolLM2-135M-Instruct tokenizer_config.json.
 (deftest model-chat-template-present
-  (let ((path (chat-model-path)))
-    (if (not path)
-        (skip "LLAMA_CPP_TEST_CHAT_MODEL not set")
-        (call-with-engine
-         path
-         (lambda (engine)
-           (let ((tmpl (llama-cpp:model-chat-template engine)))
-             (ok (stringp tmpl))
-             (ok (and tmpl (eql 0 (search "{% for message in messages %}" tmpl))))
-             (ok (and tmpl (search "<|im_start|>" tmpl)))))))))
+  (if (not (chat-model-path))
+      (skip "LLAMA_CPP_TEST_CHAT_MODEL not set")
+      (with-fixture (engine chat-engine)
+        (let ((tmpl (llama-cpp:model-chat-template engine)))
+          (ok (stringp tmpl))
+          (ok (and tmpl (eql 0 (search "{% for message in messages %}" tmpl))))
+          (ok (and tmpl (search "<|im_start|>" tmpl)))))))
 
 ;;; Special tokens (llama-cpp#16, step 2): bos_token / eos_token for a chat
 ;;; template and whether COMPLETE adds them, all through libllama.
@@ -62,28 +63,22 @@
 
 ;;; stories260K: a Llama SPM vocabulary, <s> / </s>, BOS added.
 (deftest model-special-tokens-spm
-  (let ((path (model-path)))
-    (if (not path)
-        (skip "LLAMA_CPP_TEST_MODEL not set")
-        (call-with-engine
-         path
-         (lambda (engine)
-           (ok (equal "<s>" (llama-cpp:model-bos-token engine)))
-           (ok (equal "</s>" (llama-cpp:model-eos-token engine)))
-           (ok (llama-cpp:model-adds-bos-p engine))
-           (ok (not (llama-cpp:model-adds-eos-p engine)))
-           (llama-cpp:free-engine engine)
-           (ok (signals (llama-cpp:model-bos-token engine) 'llama-cpp:llama-error)
-               "freed engine"))))))
+  (if (not (model-path))
+      (skip "LLAMA_CPP_TEST_MODEL not set")
+      (with-fixture (engine spm-engine)
+        (ok (equal "<s>" (llama-cpp:model-bos-token engine)))
+        (ok (equal "</s>" (llama-cpp:model-eos-token engine)))
+        (ok (llama-cpp:model-adds-bos-p engine))
+        (ok (not (llama-cpp:model-adds-eos-p engine)))
+        (llama-cpp:free-engine engine)
+        (ok (signals (llama-cpp:model-bos-token engine) 'llama-cpp:llama-error)
+            "freed engine"))))
 
 ;;; SmolLM2-135M-Instruct: its GGUF names <|im_start|> / <|im_end|>, no BOS added.
 (deftest model-special-tokens-chatml
-  (let ((path (chat-model-path)))
-    (if (not path)
-        (skip "LLAMA_CPP_TEST_CHAT_MODEL not set")
-        (call-with-engine
-         path
-         (lambda (engine)
-           (ok (equal "<|im_start|>" (llama-cpp:model-bos-token engine)))
-           (ok (equal "<|im_end|>" (llama-cpp:model-eos-token engine)))
-           (ok (not (llama-cpp:model-adds-bos-p engine))))))))
+  (if (not (chat-model-path))
+      (skip "LLAMA_CPP_TEST_CHAT_MODEL not set")
+      (with-fixture (engine chat-engine)
+        (ok (equal "<|im_start|>" (llama-cpp:model-bos-token engine)))
+        (ok (equal "<|im_end|>" (llama-cpp:model-eos-token engine)))
+        (ok (not (llama-cpp:model-adds-bos-p engine))))))
