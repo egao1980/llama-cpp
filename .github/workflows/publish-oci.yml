@@ -149,11 +149,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Build deps
+        # llama.cpp v1.2.0 builds Shaderc from source for the Vulkan backend
+        # (needs python3; glslc and spirv-headers are no longer used).
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential cmake git ninja-build patchelf ca-certificates curl \
-            glslc libvulkan-dev spirv-headers
+            libvulkan-dev python3
       - name: Build libllamastack (CUDA+Vulkan)
         env:
           LLAMA_CPP_FLAVOR: gpu

@@ -1,5 +1,5 @@
 (defsystem "llama-cpp"
-  :version "0.3.1"
+  :version "0.3.2"
   :description "CFFI + native overlays for ggml-org/llama.cpp (linux/amd64 and windows/amd64 are CUDA+Vulkan)"
   :author "Nikolai Matiushev"
   :license "MIT"
